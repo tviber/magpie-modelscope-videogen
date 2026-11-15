@@ -450,3 +450,27 @@ test("text generation and quote forward parameters without frame preparation", a
   assert.equal(seen[2].url,'/v1/models/search')
   assert.ok(Object.keys(tools).every(name=>name.startsWith('videogen_')))
 })
+
+test("only MiniMax H3 can enable acceleration before any service or frame request", async t => {
+  const seen = []
+  const { tools } = await fixture(t, async (req, res) => {
+    let body = ''; for await (const part of req) body += part
+    seen.push({ url: req.url, body: JSON.parse(body) })
+    res.end(JSON.stringify({ id: 'job', status: 'queued' }))
+  }, { watchJobs: false, accelerateLora: true })
+  const error = /supported only for minimax-h3/
+  for (const name of ['videogen_generate_t2v', 'videogen_generate_i2v', 'videogen_generate_flf2v', 'videogen_estimate']) {
+    for (const model of ['ltx-2.3', 'wan2.2-ti2v-5b', 'WAN_VIDEO_2_1_FLF2V_14_B']) {
+      await assert.rejects(async () => tools[name].execute({ model, prompt: 'motion', accelerate_lora: true }), error)
+    }
+  }
+  await assert.rejects(tools.videogen_generate_i2v.execute({ prompt: 'motion' }), error)
+  assert.deepEqual(seen, [])
+
+  for (const model of ['minimax-h3', 'MINIMAX_H3', 'modelscope-wan/minimax-h3']) {
+    await tools.videogen_generate_t2v.execute({ model, prompt: 'motion', accelerate_lora: true })
+    await tools.videogen_estimate.execute({ model, prompt: 'motion', accelerate_lora: true })
+  }
+  assert.equal(seen.length, 6)
+  assert.ok(seen.every(({ body }) => body.accelerate_lora === true))
+})

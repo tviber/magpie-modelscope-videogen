@@ -891,6 +891,12 @@ def test_models_diagnostics_and_control_http_authentication(tmp_path):
         assert models[2]['quality_acceptance'] == 'not_evaluated'
         assert models[3]['id'] == 'minimax-h3'
         assert models[3]['last_frame_supported']
+        for model in models:
+            supported = model['id'] == 'minimax-h3'
+            assert model['acceleration_supported'] is supported
+            assert model['acceleration_default'] is supported
+            assert model['acceleration_steps'] == (4 if supported else None)
+            assert ('accelerate_lora' in model['generation_parameters']) is supported
         result = requests.post(base+f'/v1/videos/{job["id"]}/control', headers=headers,
                                json={'action': 'pause'}, timeout=3)
         assert result.status_code == 200 and result.json()['status'] == 'paused'
@@ -962,6 +968,28 @@ def test_quote_validation_creates_no_job_or_upload(tmp_path):
     service.stop()
 
 
+@pytest.mark.parametrize('model', [
+    'ltx-2.3', 'wan2.1-flf2v-14b', 'wan2.2-i2v-a14b', 'wan2.2-ti2v-5b',
+    'wan2.2-t2v-a14b', 'wan2.1-t2v-1.3b', 'wan2.1-t2v-14b', 'wan2.1-i2v-14b',
+])
+@pytest.mark.parametrize('quote_only', [False, True])
+def test_non_h3_acceleration_rejected_before_job_creation(tmp_path, model, quote_only):
+    service = make_service(tmp_path)
+    frame = make_frame(tmp_path / 'first.png')
+    body = {'model': model, 'prompt': 'motion', 'accelerate_lora': True}
+    if '-t2v-' in model:
+        body['mode'] = 't2v'
+    else:
+        body['first_frame'] = str(frame)
+    try:
+        with pytest.raises(ServiceError, match='supported only for minimax-h3'):
+            service._submit(body, quote_only=quote_only)
+        assert service.store.list_jobs() == []
+        assert not list(service.store.jobs_dir.iterdir())
+    finally:
+        service.stop()
+
+
 def test_old_idempotency_keys_return_original_jobs_after_upgrade(tmp_path):
     from magpie_wan.service import _fingerprint
     service = make_service(tmp_path)
@@ -973,5 +1001,5 @@ def test_old_idempotency_keys_return_original_jobs_after_upgrade(tmp_path):
     retried, created = service.submit(body)
     assert retried['id'] == job['id'] and not created
     with pytest.raises(ServiceError, match='different input'):
-        service.submit({**body, 'accelerate_lora': True})
+        service.submit({**body, 'add_watermark': True})
     service.stop()
