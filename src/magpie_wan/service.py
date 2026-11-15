@@ -671,6 +671,8 @@ class WanService:
             if not isinstance(value, bool):
                 raise ServiceError(f"{name} must be a boolean")
             result[name] = value
+        if result["accelerate_lora"] and model != "minimax-h3":
+            raise ServiceError("LoRA acceleration is supported only for minimax-h3")
         for name in ("checkpoint_version_id", "vae_version_id", "num_inference_steps"):
             value = body.get(name)
             if value is not None:
@@ -1186,8 +1188,10 @@ class WanService:
             {"id": alias, "object": "model", "created": 0, "owned_by": "modelscope", "kind": "video",
              "first_frame_required": alias not in TEXT_MODELS, "image_to_video_supported": alias in IMAGE_MODELS,
              "text_to_video_supported": alias in TEXT_MODELS, "last_frame_supported": alias in LAST_FRAME_MODELS,
-             "acceleration_default": alias == "minimax-h3", "acceleration_steps": 4,
-             "generation_parameters": ["accelerate_lora", "num_inference_steps", "guidance_scale", "loras",
+             "acceleration_supported": alias == "minimax-h3",
+             "acceleration_default": alias == "minimax-h3",
+             "acceleration_steps": 4 if alias == "minimax-h3" else None,
+             "generation_parameters": (["accelerate_lora"] if alias == "minimax-h3" else []) + ["num_inference_steps", "guidance_scale", "loras",
                                        "checkpoint_version_id", "vae_version_id", "add_watermark", "seed", "negative_prompt"],
              "seconds": {"min": 1, "max": MAX_DURATION_SECONDS},
              "dimensions": {"min": 256, "max": 1536, "multiple_of": 16, "preserve_aspect_ratio": True},

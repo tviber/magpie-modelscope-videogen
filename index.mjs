@@ -13,6 +13,16 @@ const DEFAULT_SERVER_URL = "http://127.0.0.1:8765"
 const PLUGIN_VERSION = "0.0.2"
 const PROTOCOL_VERSION = 3
 
+function supportsLoraAcceleration(model) {
+  return ["minimax-h3", "MINIMAX_H3"].includes(String(model || "").split("/").at(-1))
+}
+
+function assertLoraAccelerationSupported(model, enabled) {
+  if (enabled === true && !supportsLoraAcceleration(model)) {
+    throw new Error("LoRA acceleration is supported only for minimax-h3, matching the ModelScope video interface.")
+  }
+}
+
 function serviceUrl(options) {
   const base = String(options?.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "")
   if (!/^https?:\/\//i.test(base)) throw new Error("video serviceUrl must use http:// or https://")
@@ -100,8 +110,8 @@ function generateArgs(includeLastFrame, defaultModel, textOnly = false) {
     seconds: tool.schema.number().int().min(1).max(10).optional().describe("Duration in whole seconds (1–10). Defaults to 5."),
     size: tool.schema.string().optional().describe("Optional output dimensions such as 1280x720; must preserve the frame aspect ratio."),
     model: tool.schema.string().optional().describe(`Model id; defaults to ${defaultModel}. Call videogen_get_models for all models and supported input modes.`),
-    accelerate_lora: tool.schema.boolean().optional().describe("LoRA inference acceleration; defaults on for MiniMax-H3, off for other models, uses 4 sampling steps. Disable for custom steps."),
-    num_inference_steps: tool.schema.number().int().min(1).max(50).optional().describe("Sampling steps, 1–50; disable accelerate_lora for values other than 4."),
+    accelerate_lora: tool.schema.boolean().optional().describe("LoRA inference acceleration; available only for minimax-h3, defaults on there, and uses 4 sampling steps. Disable for custom steps."),
+    num_inference_steps: tool.schema.number().int().min(1).max(50).optional().describe("Sampling steps, 1–50; MiniMax-H3 acceleration must be off for values other than 4."),
     guidance_scale: tool.schema.number().min(1.5).max(20).optional().describe("CFG prompt guidance coefficient."),
     checkpoint_version_id: tool.schema.number().int().positive().optional().describe("Optional compatible custom Checkpoint version from videogen_search_models."),
     vae_version_id: tool.schema.number().int().positive().optional().describe("Optional compatible VAE version."),
@@ -137,10 +147,13 @@ function submitTool(options, includeLastFrame, defaultModel, watch, textOnly = f
       : "Submit a ModelScope first-frame-to-video job. Returns a durable job id immediately; use videogen_get_video_status to check progress.",
     args: generateArgs(includeLastFrame, defaultModel, textOnly),
     async execute(args, ctx = {}) {
+      const model = args.model || defaultModel
+      const accelerateLora = args.accelerate_lora ?? options.accelerateLora
+      assertLoraAccelerationSupported(model, accelerateLora)
       const body = {
         prompt: args.prompt,
         mode: textOnly ? "t2v" : "i2v",
-        accelerate_lora: args.accelerate_lora ?? options.accelerateLora,
+        accelerate_lora: accelerateLora,
         num_inference_steps: args.num_inference_steps,
         guidance_scale: args.guidance_scale,
         checkpoint_version_id: args.checkpoint_version_id,
@@ -151,7 +164,7 @@ function submitTool(options, includeLastFrame, defaultModel, watch, textOnly = f
         last_frame: includeLastFrame ? args.last_frame : undefined,
         seconds: args.seconds,
         size: args.size,
-        model: args.model || defaultModel,
+        model,
         style: args.style,
         negative_prompt: args.negative_prompt,
         seed: args.seed,
@@ -463,7 +476,11 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
         execute: (args, ctx = {}) => request(options, "/v1/models/search", {method: "POST", body: JSON.stringify(args), signal: ctx.abort}) }),
       videogen_estimate: tool({ description: "Get an official magicube quote without uploading frames or submitting a task. Same parameters as generation; choose mode i2v or t2v.",
         args: { ...generateArgs(false, "minimax-h3"), mode: tool.schema.enum(["i2v", "t2v"]).optional(), last_frame: tool.schema.string().optional() },
-        execute: (args, ctx = {}) => request(options, "/v1/videos/estimate", { method: "POST", body: JSON.stringify({ ...args, model: args.model || "minimax-h3", mode: args.mode || (args.first_frame ? "i2v" : "t2v") }), signal: ctx.abort }) }),
+        execute: (args, ctx = {}) => {
+          const model = args.model || "minimax-h3"
+          assertLoraAccelerationSupported(model, args.accelerate_lora)
+          return request(options, "/v1/videos/estimate", { method: "POST", body: JSON.stringify({ ...args, model, mode: args.mode || (args.first_frame ? "i2v" : "t2v") }), signal: ctx.abort })
+        } }),
       videogen_generate_t2v: submitTool(options, false, "minimax-h3", watch, true),
       videogen_generate_flf2v: submitTool(options, true, "wan2.1-flf2v-14b", watch),
       videogen_generate_i2v: submitTool(options, false, "wan2.2-i2v-a14b", watch),
@@ -475,7 +492,8 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
           request(options, "/v1/media/roots", { signal: ctx.abort }), request(options, "/v1/accounts", { signal: ctx.abort }),
         ]); return { ...media, ...accounts, usage_unit: "魔粒",
           routing: options.routing || "balanced", preferred_account: options.preferredAccount,
-          generation_defaults: { accelerate_lora: { "minimax-h3": true, other_models: false }, accelerated_steps: 4, add_watermark: false },
+          generation_defaults: { accelerate_lora: { "minimax-h3": true, other_models: false },
+            acceleration_supported_models: ["minimax-h3"], accelerated_steps: 4, add_watermark: false },
           routing_modes: { preferred: "首选账号", balanced: "VideoGen 均衡负载：剩余魔粒最多优先，余额相同选队列最短" } } } }),
       videogen_prepare_frames: tool({ description: "Validate frame paths before submitting; explicitly enable copying images outside allowed directories.",
         args: { first_frame: tool.schema.string().min(1), last_frame: tool.schema.string().optional(), copy_to_media_root: tool.schema.boolean().optional() },
