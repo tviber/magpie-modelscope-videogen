@@ -405,7 +405,7 @@ test("operational tools send local controls and explicit reconciliation and chec
   const seen = []
   let protocol = 3
   const { tools } = await fixture(t, async (req, res) => {
-    if (req.url === '/health') return res.end(JSON.stringify({ protocol_version: protocol, service_version: '0.0.2' }))
+    if (req.url === '/health') return res.end(JSON.stringify({ protocol_version: protocol, service_version: '0.0.3' }))
     if (req.url === '/v1/diagnostics') return res.end('{"workers":[],"accounts":[],"affected_jobs":[]}')
     if (req.url === '/v1/models') return res.end('{"data":[{"id":"wan2.2-ti2v-5b"}]}')
     if (req.method === 'POST') {
