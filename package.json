@@ -1,6 +1,6 @@
 {
   "name": "magpie-modelscope-videogen",
-  "version": "0.0.3",
+  "version": "0.0.2",
   "description": "ModelScope video generation tools for WAN, MiniMax-H3 and LTX through headless browser sessions",
   "license": "MIT",
   "homepage": "https://github.com/tviber/magpie-modelscope-videogen#readme",
@@ -33,6 +33,7 @@
     "assets/modelscope-icon.png",
     "assets/README.md",
     "README.md",
+    "README.zh-CN.md",
     "PRIVACY.md",
     "LICENSE",
     "ADVANCED.md",
