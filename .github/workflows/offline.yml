@@ -25,11 +25,17 @@ jobs:
           python - <<'PY'
           import json
           info = json.load(open('pack.json'))[0]
-          expected = {'index.mjs', 'package.json', 'README.md', 'PRIVACY.md', 'pyproject.toml',
+          expected = {'index.mjs', 'package.json', 'README.md', 'PRIVACY.md', 'LICENSE',
+                      'ADVANCED.md', 'pyproject.toml',
                       'assets/modelscope-icon.png', 'assets/README.md',
+                      'src/plugin/http.mjs', 'src/plugin/frames.mjs',
+                      'src/plugin/preview.mjs', 'src/plugin/watcher.mjs',
+                      'src/plugin/tools.mjs',
                       'src/magpie_wan/__init__.py', 'src/magpie_wan/provider.py',
-                      'src/magpie_wan/service.py', 'src/magpie_wan/media.py',
-                      'src/magpie_wan/login.py'}
+                      'src/magpie_wan/service.py', 'src/magpie_wan/validation.py',
+                      'src/magpie_wan/store.py', 'src/magpie_wan/browser.py',
+                      'src/magpie_wan/http_api.py', 'src/magpie_wan/cli.py',
+                      'src/magpie_wan/media.py', 'src/magpie_wan/login.py'}
           actual = {f['path'] for f in info['files']}
           assert actual == expected, (
               f'Missing package files: {sorted(expected - actual)}; '

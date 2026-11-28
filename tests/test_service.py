@@ -521,7 +521,10 @@ def test_pending_login_is_not_scheduled_or_persisted_and_cancel_closes_browser(t
     launch = Mock(return_value=process)
     monkeypatch.setattr(module.subprocess, 'Popen', launch)
     account = service.launch_browser_account(pending=True)['id']
-    assert '--headless=new' in launch.call_args.args[0]
+    command = launch.call_args.args[0]
+    assert '--headless=new' in command
+    assert '--no-startup-window' not in command
+    assert command[-1] == 'https://modelscope.cn'
     assert json.loads((service.store.data_dir / 'browser-accounts.json').read_text()) == {}
     frame = make_frame(tmp_path / 'frame.png')
     with pytest.raises(ServiceError, match='正在登录'):
