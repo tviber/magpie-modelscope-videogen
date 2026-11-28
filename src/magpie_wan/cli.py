@@ -21,6 +21,18 @@ from .http_api import make_handler
 from .validation import default_data_dir, parse_accounts, parse_media_roots
 
 
+def _configure_stdio():
+    """确保中文帮助与自检信息在 Windows 等非 UTF-8 控制台上也能输出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def run_doctor(stream=None):
     """检查本机依赖（Python、Chrome、ffprobe、输入目录与数据目录），返回退出码。"""
     out = stream or sys.stdout
@@ -87,6 +99,7 @@ def run_init(media_dir=None, stream=None):
 
 
 def main(argv=None):
+    _configure_stdio()
     from .service import WanService
 
     parser = argparse.ArgumentParser(

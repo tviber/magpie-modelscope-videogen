@@ -15,7 +15,7 @@ def test_run_doctor_passes_when_dependencies_present(
     media_dir = tmp_path / "media"
     media_dir.mkdir()
     monkeypatch.setenv("WAN_MEDIA_ROOTS", str(media_dir))
-    monkeypatch.setenv("WAN_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WAN_SERVICE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(cli, "_browser_executable", lambda: "/usr/bin/fake-chrome")
     monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "/usr/bin/ffprobe")
 
@@ -34,7 +34,7 @@ def test_run_doctor_missing_browser_returns_nonzero(
     media_dir = tmp_path / "media"
     media_dir.mkdir()
     monkeypatch.setenv("WAN_MEDIA_ROOTS", str(media_dir))
-    monkeypatch.setenv("WAN_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WAN_SERVICE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(cli, "_browser_executable", lambda: None)
     monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "/usr/bin/ffprobe")
 
@@ -59,3 +59,17 @@ def test_run_init_creates_media_dir_and_prints_command(
     output = capsys.readouterr().out
     assert str(media_dir.resolve()) in output
     assert "magpie-wan-service" in output
+
+
+def test_help_uses_utf8_on_non_utf8_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="cp1252")
+    monkeypatch.setattr(cli.sys, "stdout", stream)
+    monkeypatch.setattr(cli.sys, "stderr", stream)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+
+    assert exc.value.code == 0
+    stream.flush()
+    assert "ModelScope VideoGen" in buffer.getvalue().decode("utf-8")
