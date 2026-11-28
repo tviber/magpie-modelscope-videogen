@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -80,6 +81,14 @@ def run_doctor(stream=None):
     return 0 if ok else 1
 
 
+def _media_root_environment(target, *, powershell=None):
+    if powershell is None:
+        powershell = os.name == "nt"
+    if powershell:
+        return "$env:WAN_MEDIA_ROOTS = '" + str(target).replace("'", "''") + "'"
+    return f"WAN_MEDIA_ROOTS={shlex.quote(str(target))}"
+
+
 def run_init(media_dir=None, stream=None):
     """创建默认输入帧目录并打印可直接复制的启动命令。"""
     out = stream or sys.stdout
@@ -88,11 +97,8 @@ def run_init(media_dir=None, stream=None):
     print(f"已就绪输入帧目录: {target}", file=out)
     print("", file=out)
     print("启动本地视频服务（复制运行即可）：", file=out)
-    if os.name == "nt":
-        print(f'  $env:WAN_MEDIA_ROOTS = "{target}"', file=out)
-        print("  magpie-wan-service", file=out)
-    else:
-        print(f'  WAN_MEDIA_ROOTS="{target}" magpie-wan-service', file=out)
+    print(f"  {_media_root_environment(target)}", file=out)
+    print("  magpie-wan-service", file=out)
     print("", file=out)
     print("启动后，在 Magpie 的供应商页面点击「登录新账号」完成魔搭登录即可使用。", file=out)
     return 0

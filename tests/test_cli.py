@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import shlex
 import pytest
 
 from magpie_wan import cli
@@ -59,6 +60,25 @@ def test_run_init_creates_media_dir_and_prints_command(
     output = capsys.readouterr().out
     assert str(media_dir.resolve()) in output
     assert "magpie-wan-service" in output
+
+
+def test_run_init_quotes_posix_media_path(
+    tmp_path: pathlib.Path,
+) -> None:
+    media_dir = tmp_path / "$literal 'quoted'"
+    command = cli._media_root_environment(media_dir, powershell=False)
+    assert shlex.split(command) == [
+        f"WAN_MEDIA_ROOTS={media_dir}",
+    ]
+
+
+def test_run_init_quotes_powershell_media_path(
+    tmp_path: pathlib.Path,
+) -> None:
+    media_dir = tmp_path / "O'Brien $HOME"
+    command = cli._media_root_environment(media_dir, powershell=True)
+    expected = "$env:WAN_MEDIA_ROOTS = '" + str(media_dir).replace("'", "''") + "'"
+    assert command == expected
 
 
 def test_help_uses_utf8_on_non_utf8_console(monkeypatch: pytest.MonkeyPatch) -> None:

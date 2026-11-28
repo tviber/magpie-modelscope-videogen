@@ -898,7 +898,7 @@ class WanService:
             port = _free_cdp_port(excluded=excluded_ports)
             command = [
                 str(executable),
-                *(["--headless=new", "--no-startup-window"] if headless else []),
+                *(["--headless=new"] if headless else []),
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={port}",
                 f"--user-data-dir={profile}",
