@@ -25,7 +25,7 @@ jobs:
           python - <<'PY'
           import json
           info = json.load(open('pack.json'))[0]
-          expected = {'index.mjs', 'package.json', 'README.md', 'PRIVACY.md', 'LICENSE',
+          expected = {'index.mjs', 'package.json', 'README.md', 'README.zh-CN.md', 'PRIVACY.md', 'LICENSE',
                       'ADVANCED.md', 'pyproject.toml',
                       'assets/modelscope-icon.png', 'assets/README.md',
                       'src/plugin/http.mjs', 'src/plugin/frames.mjs',

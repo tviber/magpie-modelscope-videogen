@@ -1,7 +1,13 @@
+import json
 import math
 import os
 import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -21,6 +27,25 @@ def make_service(tmp_path, accounts=None):
         accounts=accounts or ["http://127.0.0.1:9223"],
         media_roots=[tmp_path],
     )
+
+
+def prepare_legacy_registry(tmp_path, count=8, configured=2):
+    data_dir = tmp_path / "wan-service"
+    profiles = data_dir / "browser-profiles"
+    profiles.mkdir(parents=True)
+    accounts = {}
+    for index in range(1, count + 1):
+        account = f"account-{index}"
+        (profiles / account).mkdir()
+        accounts[account] = f"http://127.0.0.1:{9222 + index}"
+    (data_dir / "browser-accounts.json").write_text(
+        json.dumps(accounts), encoding="utf-8",
+    )
+    configured_urls = {
+        f"account-{index}": f"http://127.0.0.1:{9322 + index}"
+        for index in range(1, configured + 1)
+    }
+    return data_dir, configured_urls
 
 
 def test_submit_persists_job_and_deduplicates_explicit_idempotency_key(tmp_path):
@@ -580,7 +605,7 @@ def test_saved_managed_account_is_reassigned_when_port_became_configured(tmp_pat
     restored.stop()
 
 
-def test_configured_account_with_private_profile_is_restarted_as_managed(tmp_path, monkeypatch):
+def test_configured_managed_account_launches_only_when_used(tmp_path, monkeypatch):
     from unittest.mock import Mock
     import magpie_wan.service as module
     browser = tmp_path / 'chrome'
@@ -594,16 +619,23 @@ def test_configured_account_with_private_profile_is_restarted_as_managed(tmp_pat
     launch = Mock(return_value=process)
     monkeypatch.setattr(module.subprocess, 'Popen', launch)
     service = make_service(tmp_path, {'account-1': 'http://127.0.0.1:9223'})
-    monkeypatch.setattr(service, '_start_account_worker', lambda _account: None)
+    workers = []
+    monkeypatch.setattr(service, '_start_account_worker', workers.append)
     assert service._startup_accounts == set()
     service.start()
+    assert not launch.called
+    assert workers == []
+    frame = make_frame(tmp_path / 'first.png')
+    service.submit({'prompt': 'motion', 'first_frame': str(frame)})
+    assert workers == ['account-1']
+    service._ensure_managed_browser('account-1')
     assert service.account_urls['account-1'] == 'http://127.0.0.1:19460'
     assert f'--user-data-dir={profile}' in launch.call_args.args[0]
     service.stop()
     restored = make_service(tmp_path, {'account-1': 'http://127.0.0.1:9223'})
     monkeypatch.setattr(restored, '_start_account_worker', lambda _account: None)
     restored.start()
-    assert restored.account_urls['account-1'] == 'http://127.0.0.1:19460'
+    assert launch.call_count == 1
     assert restored._startup_accounts == set()
     restored.stop()
 
@@ -631,10 +663,406 @@ def test_managed_restart_reuses_profile_and_stops_owned_browser(tmp_path, monkey
     restored = make_service(tmp_path)
     monkeypatch.setattr(restored, '_start_account_worker', lambda _: None)
     restored.start()
+    assert launch.call_count == 1
+    restored._ensure_managed_browser(account)
     assert restored.account_urls[account].endswith(':19458')
     assert f'--user-data-dir={profile}' in launch.call_args.args[0]
     restored.stop()
     processes[1].terminate.assert_called_once()
+
+
+def test_eight_registry_accounts_with_zero_jobs_launch_no_browser(tmp_path, monkeypatch):
+    import magpie_wan.service as module
+
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    launch = Mock()
+    monkeypatch.setattr(module, "_browser_executable", lambda: tmp_path / "chrome")
+    monkeypatch.setattr(module.subprocess, "Popen", launch)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+
+    assert len(service.accounts) == 8
+    service.start()
+
+    assert not launch.called
+    assert service.workers == []
+    assert service._worker_threads == {}
+    assert service._browser_processes == {}
+    assert service._enabled_accounts == {"account-1", "account-2"}
+    assert service.account_snapshot("account-8")["status"] == "disabled"
+    assert all(
+        (data_dir / "browser-profiles" / f"account-{index}").is_dir()
+        for index in range(1, 9)
+    )
+    service.stop()
+
+
+def test_only_accounts_with_active_jobs_are_restored(tmp_path, monkeypatch):
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    frame = make_frame(tmp_path / "first.png")
+    service.submit({
+        "prompt": "legacy profile recovery",
+        "first_frame": str(frame),
+        "account": "account-7",
+    })
+    started = []
+    monkeypatch.setattr(service, "_start_account_worker", started.append)
+
+    service.start()
+
+    assert started == ["account-7"]
+    assert service.workers == []
+    service.stop()
+
+
+def test_idle_worker_releases_its_browser_after_ttl(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import magpie_wan.service as module
+
+    profile = tmp_path / "wan-service" / "browser-profiles" / "account-1"
+    profile.mkdir(parents=True)
+    service = WanService(
+        data_dir=tmp_path / "wan-service",
+        accounts={"account-1": "http://127.0.0.1:9223"},
+        media_roots=[tmp_path],
+        idle_seconds=0.1,
+        poll_seconds=2,
+    )
+    client = Mock()
+    client.identity.return_value = "Id:123"
+    client.profile.return_value = "Idle user"
+    client.balance.return_value = {"available_balance": 10}
+    stopped = []
+    monkeypatch.setattr(module.ms_provider, "connect", lambda *_args: client)
+    monkeypatch.setattr(service, "_ensure_managed_browser", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        service, "_playwright_session",
+        lambda _account: nullcontext(Mock()),
+    )
+    browser = Mock()
+    browser.poll.return_value = None
+    service._browser_processes["account-1"] = browser
+
+    def stop(account):
+        stopped.append(account)
+        service._browser_processes.pop(account, None)
+
+    monkeypatch.setattr(service, "_stop_browser", stop)
+
+    service._start_account_worker("account-1")
+    worker = service._worker_threads["account-1"]
+    worker.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert stopped == ["account-1"]
+    assert "account-1" not in service._worker_threads
+    assert service.workers == []
+    service.stop()
+
+
+def test_stop_browser_kills_the_entire_owned_process_group(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX process groups are covered on macOS/Linux")
+    child_file = tmp_path / "child.pid"
+    script = f"sleep 60 & echo $! > {child_file}; wait"
+    process = subprocess.Popen(
+        ["sh", "-c", script],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        while not child_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        child_pid = int(child_file.read_text().strip())
+        pgid = os.getpgid(process.pid)
+        service = make_service(tmp_path)
+        service._browser_processes["account-1"] = process
+        service._browser_modes["account-1"] = True
+        service._record_browser_process("account-1", process, tmp_path / "profile")
+
+        service._stop_browser("account-1")
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if not service._group_alive(pgid):
+                break
+            time.sleep(0.02)
+        assert not service._group_alive(pgid)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        service.stop()
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(os.getpgid(process.pid), 9)
+            except (ProcessLookupError, OSError):
+                pass
+
+
+def test_start_reaps_profile_browser_left_by_a_crash(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX orphan reaping is covered on macOS/Linux")
+    data_dir = tmp_path / "wan-service"
+    profile = data_dir / "browser-profiles" / "account-1"
+    profile.mkdir(parents=True)
+    process = subprocess.Popen(
+        [
+            sys.executable, "-c", "import time; time.sleep(60)",
+            f"--user-data-dir={profile}",
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    (data_dir / "browser-processes.json").write_text(json.dumps({
+        "browsers": {
+            "account-1": {
+                "pid": process.pid,
+                "pgid": os.getpgid(process.pid),
+                "profile": str(profile),
+                "started_at": time.time(),
+            },
+        },
+        "drivers": {},
+    }), encoding="utf-8")
+    service = WanService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
+    try:
+        service.start()
+        process.wait(timeout=3)
+        assert process.poll() is not None
+        service.stop()
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(os.getpgid(process.pid), 9)
+            except (ProcessLookupError, OSError):
+                pass
+
+
+def test_start_reaps_recorded_playwright_driver_left_by_a_crash(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX driver reaping is covered on macOS/Linux")
+    data_dir = tmp_path / "wan-service"
+    data_dir.mkdir(parents=True)
+    process = subprocess.Popen(
+        [
+            sys.executable, "-c", "import time; time.sleep(60)",
+            "/opt/playwright/driver/package/cli.js", "run-driver",
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    (data_dir / "browser-processes.json").write_text(json.dumps({
+        "browsers": {},
+        "drivers": {"account-1": [process.pid]},
+    }), encoding="utf-8")
+    service = WanService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
+    try:
+        service.start()
+        process.wait(timeout=3)
+        assert process.poll() is not None
+        service.stop()
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(os.getpgid(process.pid), 9)
+            except (ProcessLookupError, OSError):
+                pass
+
+
+def test_watchdog_recycles_a_high_cpu_browser_and_honors_the_cap(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import magpie_wan.service as module
+
+    monkeypatch.setattr(module, "_browser_executable", lambda: tmp_path / "chrome")
+    service = make_service(tmp_path)
+    service.browser_cpu_samples = 2
+    process = Mock()
+    process.poll.return_value = None
+    process.pid = 4242
+    service._browser_processes["account-1"] = process
+    service._browser_modes["account-1"] = True
+    service._worker_threads["account-1"] = Mock()
+    monkeypatch.setattr(service, "_process_group_cpu", lambda _pid: 99.0)
+    stopped = []
+
+    def stop(account):
+        stopped.append(account)
+        service._browser_processes.pop(account, None)
+
+    monkeypatch.setattr(service, "_stop_browser", stop)
+    service._watchdog_once()
+    assert stopped == []
+    service._watchdog_once()
+    assert stopped == ["account-1"]
+    service.stop()
+
+
+def test_watchdog_recycles_a_hung_idle_worker(tmp_path, monkeypatch):
+    service = make_service(tmp_path)
+    service.worker_hung_seconds = 1
+    process = Mock()
+    process.poll.return_value = None
+    process.pid = 4242
+    worker = Mock()
+    worker.is_alive.return_value = True
+    service._browser_processes["account-1"] = process
+    service._browser_modes["account-1"] = True
+    service._worker_threads["account-1"] = worker
+    service._worker_heartbeats["account-1"] = time.monotonic() - 2
+    stopped = []
+    drivers = []
+    service._stop_browser = lambda account: stopped.append(account)
+    service._kill_tracked_drivers = lambda account: drivers.append(account)
+    monkeypatch.setattr(service, "_process_group_cpu", lambda _pid: 0.0)
+
+    service._watchdog_once()
+
+    assert stopped == ["account-1"]
+    assert drivers == ["account-1"]
+    service.stop()
+
+
+def test_browser_capacity_rejects_a_third_active_browser_and_reclaims_idle(tmp_path):
+    from unittest.mock import Mock
+
+    service = make_service(tmp_path, {
+        f"account-{index}": f"http://127.0.0.1:{9222 + index}"
+        for index in range(1, 4)
+    })
+    service.max_browsers = 2
+    frame = make_frame(tmp_path / "frame.png")
+    for account in ("account-1", "account-2"):
+        service.submit({
+            "prompt": f"work for {account}",
+            "first_frame": str(frame),
+            "account": account,
+        })
+    for account in ("account-1", "account-2"):
+        browser = Mock()
+        browser.poll.return_value = None
+        service._browser_processes[account] = browser
+    stopped = []
+    service._stop_browser = lambda account: stopped.append(account)
+
+    with pytest.raises(ServiceError, match="并发浏览器数量已达上限"):
+        service._ensure_browser_capacity("account-3")
+
+    service.store.update(
+        service.store.next_for_account("account-2")["id"], status="paused",
+    )
+    service._ensure_browser_capacity("account-3")
+    assert stopped == ["account-2"]
+    service.stop()
+
+
+def test_disabling_an_account_does_not_interrupt_its_active_job(tmp_path):
+    service = make_service(tmp_path)
+    frame = make_frame(tmp_path / "frame.png")
+    service.submit({"prompt": "active work", "first_frame": str(frame)})
+    browser = Mock()
+    browser.poll.return_value = None
+    service._browser_processes["account-1"] = browser
+    stopped = []
+    service._stop_browser = lambda account: stopped.append(account)
+
+    service.set_account_enabled("account-1", False)
+
+    assert stopped == []
+    assert service._enabled_accounts == set()
+    job = service.store.next_for_account("account-1")
+    service.store.update(job["id"], status="paused")
+    service.set_account_enabled("account-1", False)
+    assert stopped == ["account-1"]
+    service.stop()
+
+
+def test_registry_enablement_is_persisted_and_legacy_entries_stay_retired(tmp_path):
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    assert "account-3" not in service._enabled_accounts
+
+    service.set_account_enabled("account-3", True)
+    service.stop()
+    payload = json.loads((data_dir / "browser-accounts.json").read_text())
+    assert payload["accounts"]["account-3"]["enabled"] is True
+    assert payload["accounts"]["account-4"]["enabled"] is False
+
+    restored = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    assert "account-3" in restored._enabled_accounts
+    restored.set_account_enabled("account-3", False)
+    assert restored.account_snapshot("account-3")["status"] == "disabled"
+    assert (data_dir / "browser-profiles" / "account-3").is_dir()
+    restored.stop()
+
+
+def test_explicit_registry_disable_overrides_configured_default(tmp_path):
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    assert "account-1" in service._enabled_accounts
+
+    service.set_account_enabled("account-1", False)
+    service.stop()
+    restored = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+
+    assert "account-1" not in restored._enabled_accounts
+    assert restored.account_snapshot("account-1")["status"] == "disabled"
+    restored.stop()
+
+
+def test_configured_accounts_cannot_be_evicted_from_the_registry(tmp_path):
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+
+    with pytest.raises(ServiceError, match="启动配置"):
+        service.forget_browser_account("account-1")
+
+    assert service.account_snapshot("account-1") is not None
+    service.stop()
+
+
+def test_account_policy_http_can_disable_and_forget_a_historical_profile(tmp_path):
+    import threading
+    from http.server import ThreadingHTTPServer
+    import requests
+    from magpie_wan.service import make_handler
+
+    data_dir, configured = prepare_legacy_registry(tmp_path)
+    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service, "token"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    headers = {"Authorization": "Bearer token"}
+    try:
+        assert requests.patch(
+            base + "/v1/accounts/account-3", json={"enabled": True}, timeout=3,
+        ).status_code == 401
+        enabled = requests.patch(
+            base + "/v1/accounts/account-3", headers=headers,
+            json={"enabled": True}, timeout=3,
+        )
+        assert enabled.status_code == 200
+        assert enabled.json()["enabled"] is True
+        disabled = requests.patch(
+            base + "/v1/accounts/account-3", headers=headers,
+            json={"enabled": False}, timeout=3,
+        )
+        assert disabled.json()["status"] == "disabled"
+        removed = requests.delete(
+            base + "/v1/accounts/account-3", headers=headers, timeout=3,
+        )
+        assert removed.status_code == 200
+        assert removed.json()["profile_retained"] is True
+        assert requests.get(
+            base + "/v1/accounts/account-3", headers=headers, timeout=3,
+        ).status_code == 404
+        assert (data_dir / "browser-profiles" / "account-3").is_dir()
+    finally:
+        server.shutdown()
+        thread.join(timeout=3)
+        server.server_close()
+        service.stop()
 
 
 def test_identity_lookup_preserves_unique_binding_and_job_owner(tmp_path):
@@ -721,6 +1149,8 @@ def test_clean_device_starts_without_phantom_accounts_and_restores_login(tmp_pat
     monkeypatch.setattr(restored, '_start_account_worker', lambda _: None)
     restored.start()
     assert restored.accounts == ['account-1']
+    assert restored.account_urls[account].endswith(':19460')
+    restored._ensure_managed_browser(account)
     assert restored.account_urls[account].endswith(':19461')
     restored.store.verify_identity(account, 'Name:original')
     with pytest.raises(ServiceError, match='identity mismatch'):

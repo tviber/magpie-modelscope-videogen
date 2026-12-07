@@ -166,8 +166,15 @@ class LoginTask:
 
     def run(self):
         try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as pw:
+            if not self.live():
+                return
+            session_factory = getattr(self.service, "_playwright_session", None)
+            if callable(session_factory):
+                session = session_factory(self.account)
+            else:
+                from playwright.sync_api import sync_playwright
+                session = sync_playwright()
+            with session as pw:
                 # Only the login thread switches modes, after its task has been
                 # registered so workers cannot race the visible browser launch.
                 if not self.live():

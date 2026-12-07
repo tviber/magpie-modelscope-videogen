@@ -22,6 +22,13 @@ magpie-wan-service init [--media-dir PATH]
 | `WAN_MODELSCOPE_ACCOUNTS` | `{}` | 预配置的稳定账号 ID 到浏览器调试地址的 JSON 映射 |
 | `WAN_MODELSCOPE_CDP_URLS` | 无 | 逗号分隔的浏览器调试地址列表（兼容旧配置） |
 | `WAN_SERVICE_POLL_SECONDS` | `15` | 后台轮询魔搭任务状态的间隔秒数（最小 2 秒） |
+| `WAN_SERVICE_IDLE_SECONDS` | `120` | 账号无排队/生成任务后，关闭其浏览器与 Playwright 会话前的空闲秒数 |
+| `WAN_SERVICE_MAX_BROWSERS` | `2` | 同时运行的托管浏览器上限；满载时会先回收空闲浏览器 |
+| `WAN_SERVICE_WATCHDOG_SECONDS` | `30` | 浏览器健康检查间隔 |
+| `WAN_SERVICE_BROWSER_CPU_PERCENT` | `80` | 单个浏览器进程组的高 CPU 阈值（连续采样超限后回收） |
+| `WAN_SERVICE_BROWSER_CPU_SAMPLES` | `3` | 触发高 CPU 回收所需的连续采样次数 |
+| `WAN_SERVICE_WORKER_HUNG_SECONDS` | `600` | Worker 心跳超过该秒数未更新时强制回收浏览器与 Playwright 驱动 |
+| `WAN_SERVICE_ROUTING_REFRESH_SECONDS` | `5` | 均衡路由遇到过期余额时，等待懒启动账号刷新余额的最长秒数 |
 
 ## 2. 多账号与路由策略
 
@@ -32,6 +39,20 @@ magpie-wan-service init [--media-dir PATH]
 * 显式传入 `account` 参数会覆盖路由策略，直接投递到该账号。
 
 如需把旧数据库队列一次性绑定到当前已登录账号，可运行 `magpie-wan-service --bind-accounts`。
+
+### 浏览器生命周期与账号停用
+
+服务启动时不会为配置账号或历史 Profile 预先拉起 Chrome。只有提交任务、登录、估价/检索，或恢复存在未完成任务的账号时，才会按需启动浏览器。无任务账号会在 `WAN_SERVICE_IDLE_SECONDS` 后关闭 Playwright 会话与整个 Chrome 进程组。
+
+`browser-accounts.json` 使用带 `enabled` 字段的 v2 注册表格式；旧版扁平映射仍可读取，其中不在当前启动配置里的历史条目视为未启用，历史 Profile 不再参与自动启动。显式的 `enabled: false` 会覆盖启动配置默认值并在重启后保留。启动配置中的账号需先从环境配置移除，才能淘汰注册表条目。原生客户端可管理账号生命周期：
+
+```http
+PATCH /v1/accounts/{account}       {"enabled": false}
+DELETE /v1/accounts/{account}      # 淘汰注册表条目，默认保留 Profile
+DELETE /v1/accounts/{account}?delete_profile=1
+```
+
+停服、重启与崩溃恢复都会按进程组清理带插件 `--user-data-dir` 的 Chrome，并清理记录的 Playwright 驱动进程，避免孤儿 renderer 持续占用 CPU 与 Swap。
 
 ## 3. 14 个 `videogen_*` 工具速查
 
