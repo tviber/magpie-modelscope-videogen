@@ -22,7 +22,7 @@ class LoginTask:
         self.lock = threading.RLock()
         self.state, self.error = "starting", None
         self.result_account = None
-        self.thread = threading.Thread(target=self.run, name="wan-login", daemon=True)
+        self.thread = threading.Thread(target=self.run, name="videogen-login", daemon=True)
 
     def snapshot(self):
         with self.lock:

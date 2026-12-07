@@ -1,6 +1,6 @@
 // 输入帧路径校验与本地暂存（staging）。
 //
-// Python 服务端出于安全考虑只读 WAN_MEDIA_ROOTS 内的图片，且绝不开放任意路径复制接口；
+// Python 服务端出于安全考虑只读 VIDEOGEN_MEDIA_ROOTS 内的图片，且绝不开放任意路径复制接口；
 // 当帧位于允许目录之外且用户显式传入 copy_to_media_root=true 时，由插件端在本机复制到
 // 第一个允许目录的临时子目录，再交由服务端做图片内容与尺寸校验。
 
@@ -22,7 +22,7 @@ function insideRoot(path, roots) {
 }
 
 async function prepareFrame(path, options, signal, copyToRoot, roots, created) {
-  if (!isAbsolute(path)) throw new Error("WAN frame paths must be absolute local paths")
+  if (!isAbsolute(path)) throw new Error("VideoGen frame paths must be absolute local paths")
   // Resolve symlinks and '..' before checking containment; the service checks again.
   const source = await realpath(path)
   const info = await stat(source)
@@ -31,12 +31,12 @@ async function prepareFrame(path, options, signal, copyToRoot, roots, created) {
   let candidate = source
   if (!insideRoot(source, allowed)) {
     if (!copyToRoot) {
-      throw new Error(`Frame is outside WAN_MEDIA_ROOTS. Allowed directories: ${roots.join(", ")}. Set copy_to_media_root=true to copy this image into the first allowed directory.`)
+      throw new Error(`Frame is outside VIDEOGEN_MEDIA_ROOTS. Allowed directories: ${roots.join(", ")}. Set copy_to_media_root=true to copy this image into the first allowed directory.`)
     }
     const host = new URL(serviceUrl(options)).hostname
     if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) throw new Error("Automatic frame copying requires a service on this computer")
     if (!allowed.length) throw new Error("video service did not report an input directory")
-    const directory = await mkdtemp(join(allowed[0], ".magpie-wan-"))
+    const directory = await mkdtemp(join(allowed[0], ".magpie-videogen-"))
     created.push(directory)
     candidate = join(directory, basename(source))
     await copyFile(source, candidate, constants.COPYFILE_EXCL)

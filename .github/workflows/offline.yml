@@ -31,11 +31,11 @@ jobs:
                       'src/plugin/http.mjs', 'src/plugin/frames.mjs',
                       'src/plugin/preview.mjs', 'src/plugin/watcher.mjs',
                       'src/plugin/tools.mjs',
-                      'src/magpie_wan/__init__.py', 'src/magpie_wan/provider.py',
-                      'src/magpie_wan/service.py', 'src/magpie_wan/validation.py',
-                      'src/magpie_wan/store.py', 'src/magpie_wan/browser.py',
-                      'src/magpie_wan/http_api.py', 'src/magpie_wan/cli.py',
-                      'src/magpie_wan/media.py', 'src/magpie_wan/login.py'}
+                      'src/magpie_videogen/__init__.py', 'src/magpie_videogen/provider.py',
+                      'src/magpie_videogen/service.py', 'src/magpie_videogen/validation.py',
+                      'src/magpie_videogen/store.py', 'src/magpie_videogen/browser.py',
+                      'src/magpie_videogen/http_api.py', 'src/magpie_videogen/cli.py',
+                      'src/magpie_videogen/media.py', 'src/magpie_videogen/login.py'}
           actual = {f['path'] for f in info['files']}
           assert actual == expected, (
               f'Missing package files: {sorted(expected - actual)}; '
@@ -45,7 +45,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os, pathlib, subprocess
-          temp = pathlib.Path(os.environ['RUNNER_TEMP']) / 'wan-clean'
+          temp = pathlib.Path(os.environ['RUNNER_TEMP']) / 'videogen-clean'
           temp.mkdir()
           (temp / 'package.json').write_text('{"private":true,"type":"module"}')
           archive = pathlib.Path(json.load(open('pack.json'))[0]['filename']).resolve()
@@ -54,13 +54,14 @@ jobs:
                           '--cache', str(temp / 'cache'), str(archive)], cwd=temp, check=True)
           package = temp / 'node_modules/magpie-modelscope-videogen'
           with open(os.environ['GITHUB_ENV'], 'a') as env:
-              env.write('WAN_TEST_PLUGIN=' + (package / 'index.mjs').as_uri() + '\n')
-              env.write('WAN_PACKAGED_SOURCE=' + str(package) + '\n')
+              env.write('VIDEOGEN_TEST_PLUGIN=' + (package / 'index.mjs').as_uri() + '\n')
+              env.write('VIDEOGEN_PACKAGED_SOURCE=' + str(package) + '\n')
           PY
       - name: Test packaged JavaScript tools
         run: node --test --test-concurrency=1 tests/test_plugin.mjs
       - name: Install packaged Python service and run offline tests
         run: |
-          python -m pip install "${WAN_PACKAGED_SOURCE}[test]"
+          python -m pip install "${VIDEOGEN_PACKAGED_SOURCE}[test]"
           python -m pytest -q
+          magpie-videogen-service --help
           magpie-wan-service --help

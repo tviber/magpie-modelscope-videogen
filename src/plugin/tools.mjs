@@ -1,4 +1,4 @@
-// 暴露给 Magpie / MCP 的 14 个 videogen_* 工具定义。
+// 暴露给 Magpie / MCP 的 15 个 videogen_* 工具定义。
 //
 // 只有三个生成工具（t2v / i2v / flf2v）挂了 magpie.route 元数据，避免轮询与下载请求
 // 在 Magpie Routing 日志里产生重复的视频生成记录。
@@ -221,6 +221,13 @@ export function createTools(options, watch, pluginVersion) {
           routing_modes: { preferred: "首选账号", balanced: "VideoGen 均衡负载：剩余魔粒最多优先，余额相同选队列最短" },
         }
       },
+    }),
+    videogen_refresh_account: tool({
+      description: "Refresh one saved ModelScope account's login and magicube balance on demand. This briefly launches that account's browser and returns cached state with stale=true if it is still starting.",
+      args: { account: tool.schema.string().min(1).describe("Configured ModelScope account ID, such as account-1.") },
+      execute: ({ account }, ctx = {}) => request(options, `/v1/accounts/${encodeURIComponent(account)}/refresh`, {
+        method: "POST", body: "{}", signal: ctx.abort, timeoutMs: 30_000,
+      }),
     }),
     videogen_prepare_frames: tool({
       description: "Validate frame paths before submitting; explicitly enable copying images outside allowed directories.",

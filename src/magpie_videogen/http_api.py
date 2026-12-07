@@ -1,6 +1,6 @@
 """本地回环 HTTP API 路由层。
 
-只处理鉴权、请求体大小/格式校验与响应序列化，所有业务状态流转委托给 WanService。
+只处理鉴权、请求体大小/格式校验与响应序列化，所有业务状态流转委托给 VideoGenService。
 """
 
 from __future__ import annotations
@@ -28,11 +28,11 @@ def _error_payload(message, code="invalid_request_error", param=None):
 
 def make_handler(service, token=None):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "magpie-wan/1.0"
+        server_version = "magpie-videogen/1.0"
 
         def log_message(self, fmt, *args):
             # Keep request logs free of headers, query strings and request bodies.
-            print(f"WAN HTTP {self.address_string()} {self.command}", flush=True)
+            print(f"VideoGen HTTP {self.address_string()} {self.command}", flush=True)
 
         def _authorized(self):
             if token is None:
@@ -227,6 +227,17 @@ def make_handler(service, token=None):
                     return self._json(exc.status, _error_payload(exc, exc.code))
                 except ValueError:
                     return self._json(400, _error_payload("Invalid login request"))
+            if len(parts) == 4 and parts[:2] == ["v1", "accounts"] and parts[3] == "refresh":
+                if not self._check_auth():
+                    return
+                if self.headers.get("Origin"):
+                    return self._json(403, _error_payload("Use the Magpie account action."))
+                try:
+                    return self._json(200, service.refresh_account(parts[2]))
+                except ServiceError as exc:
+                    return self._json(exc.status, _error_payload(exc, exc.code))
+                except Exception:
+                    return self._json(500, _error_payload("Could not refresh account.", "server_error"))
             if path == "/v1/accounts/new":
                 return self._json(410, _error_payload("Use /v1/logins to verify login before saving an account."))
             is_submit = path == "/v1/videos"

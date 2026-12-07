@@ -26,8 +26,8 @@
 
 因此这个插件拆成两部分协同工作：
 
-1. **本地 Python 服务（`magpie-wan-service`）**：默认绑定在 `127.0.0.1:8765`，仅在提交任务、登录或估价时按需拉起无头 Chrome，并负责任务排队、SQLite 持久化与成品下载；空闲会话会自动回收。
-2. **Magpie 插件（`index.mjs`）**：把生成、查状态、下成品、估价、搜 LoRA 等能力暴露为 14 个 `videogen_*` 工具，提交任务后立刻返回任务 ID，不阻塞对话，出片后主动提醒。
+1. **本地 Python 服务（`magpie-videogen-service`）**：默认绑定在 `127.0.0.1:8765`，仅在提交任务、登录或估价时按需拉起无头 Chrome，并负责任务排队、SQLite 持久化与成品下载；空闲会话会自动回收。
+2. **Magpie 插件（`index.mjs`）**：把生成、查状态、下成品、估价、刷新账号、搜 LoRA 等能力暴露为 15 个 `videogen_*` 工具，提交任务后立刻返回任务 ID，不阻塞对话，出片后主动提醒。
 
 登录时只会短暂弹出一个 Chrome 窗口让你完成短信/滑块验证码，验证通过后自动关闭并切回后台无头模式，不需要手动复制 Cookie。
 
@@ -46,15 +46,15 @@ source .venv/bin/activate
 pip install -e .
 
 # 创建允许读取图片的目录并生成启动片段，然后自检环境
-magpie-wan-service init --media-dir ~/Pictures/wan-inputs
-magpie-wan-service doctor
+magpie-videogen-service init --media-dir ~/videogen-inputs
+magpie-videogen-service doctor
 ```
 
 确认 `doctor` 全部通过后，启动本地服务（按 `init` 输出的环境变量运行）：
 
 ```bash
-export WAN_MEDIA_ROOTS=~/Pictures/wan-inputs
-magpie-wan-service
+export VIDEOGEN_MEDIA_ROOTS=~/videogen-inputs
+magpie-videogen-service
 ```
 
 ### 第 2 步：在 Magpie 中安装插件
@@ -80,7 +80,7 @@ magpie plugin add /你的本地路径/magpie-modelscope-videogen
 直接用自然语言告诉 Magpie 即可，常见用法：
 
 * **文生视频**：`用 minimax-h3 生成一段 5 秒视频：雨夜东京街头霓虹倒影，慢推镜头`
-* **图生视频 / 首尾帧**：`把 /Users/me/Pictures/wan-inputs/start.png 和 end.png 用 wan2.1-flf2v-14b 做成 5 秒过渡视频`
+* **图生视频 / 首尾帧**：`把 /Users/me/videogen-inputs/start.png 和 end.png 用 wan2.1-flf2v-14b 做成 5 秒过渡视频`
 * **生成前先估价**：`先估算一下用 wan2.2-i2v-a14b 生成 5 秒 720p 视频要多少魔粒，别提交`
 * **搭配 LoRA**：`先搜一下适配 wan2.2-i2v-a14b 的电影质感 LoRA，再结合首帧出片`
 * **查进度与取成品**：提交后会拿到 `job_id`，随时让 Magpie 查询进度或下载成品（会自动保存 MP4、关键帧预览和 HTML 预览页）。
@@ -89,10 +89,10 @@ magpie plugin add /你的本地路径/magpie-modelscope-videogen
 
 | 现象 | 排查方式 |
 | --- | --- |
-| 提示找不到浏览器 | 运行 `magpie-wan-service doctor` 查看探测结果，确认已安装 Google Chrome 或 Chromium |
-| 图片提示不在允许目录 | 服务端只读取 `WAN_MEDIA_ROOTS` 内的文件；把图片放进该目录，或在调用时允许 `copy_to_media_root=true` |
+| 提示找不到浏览器 | 运行 `magpie-videogen-service doctor` 查看探测结果，确认已安装 Google Chrome 或 Chromium |
+| 图片提示不在允许目录 | 服务端只读取 `VIDEOGEN_MEDIA_ROOTS` 内的文件；把图片放进该目录，或在调用时允许 `copy_to_media_root=true` |
 | 账号显示过期或余额不可用 | 在 Magpie 中重新点 **登录新账号** 刷新会话，或用 `videogen_diagnose` 检查服务与插件版本是否一致 |
-| 端口冲突或服务未启动 | 检查 `127.0.0.1:8765` 是否被占用；可用 `WAN_SERVICE_PORT` 换端口，并让插件 `serverUrl` 指向同一地址 |
+| 端口冲突或服务未启动 | 检查 `127.0.0.1:8765` 是否被占用；可用 `VIDEOGEN_SERVICE_PORT` 换端口，并让插件 `serverUrl` 指向同一地址 |
 | 升级后看不到旧账号 | 插件内部 provider ID 固定为 `modelscope-wan`，升级包名不会丢账号；若更换了数据目录请参考进阶文档迁移 |
 
 ## 刻意不做的事
@@ -103,6 +103,6 @@ magpie plugin add /你的本地路径/magpie-modelscope-videogen
 
 ## 进阶文档与隐私
 
-* 进阶配置（手动接管 CDP 端口、多账号路由、14 个工具完整参考、`unknown_submission` 对账、架构与模块划分）：见 [ADVANCED.md](ADVANCED.md)
+* 进阶配置（手动接管 CDP 端口、多账号路由、15 个工具完整参考、`unknown_submission` 对账、架构与模块划分）：见 [ADVANCED.md](ADVANCED.md)
 * 本地数据与隐私说明：见 [PRIVACY.md](PRIVACY.md)
 * 开源协议：MIT，见 [LICENSE](LICENSE)

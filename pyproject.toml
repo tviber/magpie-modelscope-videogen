@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "magpie-wan-service"
-version = "0.0.4"
+name = "magpie-videogen-service"
+version = "0.0.5"
 description = "Local ModelScope video generation service for Magpie tools"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,7 +14,8 @@ dependencies = [
 ]
 
 [project.scripts]
-magpie-wan-service = "magpie_wan.service:main"
+magpie-videogen-service = "magpie_videogen.service:main"
+magpie-wan-service = "magpie_videogen.service:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

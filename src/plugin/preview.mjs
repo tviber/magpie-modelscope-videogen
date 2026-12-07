@@ -41,7 +41,7 @@ export async function downloadResult(options, jobId, abort) {
   if (result.status !== "completed") return result
   const root = resultRoot(options)
   await mkdir(root, { recursive: true, mode: 0o700 })
-  const directory = await mkdtemp(join(root, "wan-"))
+  const directory = await mkdtemp(join(root, "videogen-"))
   const output = join(directory, "video.mp4")
   try {
     // Never forward authentication to URLs supplied in a response.

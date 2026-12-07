@@ -7,7 +7,7 @@ import pathlib
 import shlex
 import pytest
 
-from magpie_wan import cli
+from magpie_videogen import cli
 
 
 def test_run_doctor_passes_when_dependencies_present(
@@ -15,8 +15,8 @@ def test_run_doctor_passes_when_dependencies_present(
 ) -> None:
     media_dir = tmp_path / "media"
     media_dir.mkdir()
-    monkeypatch.setenv("WAN_MEDIA_ROOTS", str(media_dir))
-    monkeypatch.setenv("WAN_SERVICE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VIDEOGEN_MEDIA_ROOTS", str(media_dir))
+    monkeypatch.setenv("VIDEOGEN_SERVICE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(cli, "_browser_executable", lambda: "/usr/bin/fake-chrome")
     monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "/usr/bin/ffprobe")
 
@@ -26,7 +26,7 @@ def test_run_doctor_passes_when_dependencies_present(
 
     assert code == 0
     assert "[OK  ] Chrome / Chromium" in output
-    assert "[OK  ] WAN_MEDIA_ROOTS" in output
+    assert "[OK  ] VIDEOGEN_MEDIA_ROOTS" in output
 
 
 def test_run_doctor_missing_browser_returns_nonzero(
@@ -34,8 +34,8 @@ def test_run_doctor_missing_browser_returns_nonzero(
 ) -> None:
     media_dir = tmp_path / "media"
     media_dir.mkdir()
-    monkeypatch.setenv("WAN_MEDIA_ROOTS", str(media_dir))
-    monkeypatch.setenv("WAN_SERVICE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VIDEOGEN_MEDIA_ROOTS", str(media_dir))
+    monkeypatch.setenv("VIDEOGEN_SERVICE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(cli, "_browser_executable", lambda: None)
     monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "/usr/bin/ffprobe")
 
@@ -50,7 +50,7 @@ def test_run_doctor_missing_browser_returns_nonzero(
 def test_run_init_creates_media_dir_and_prints_command(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    media_dir = tmp_path / "wan-media"
+    media_dir = tmp_path / "videogen-media"
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["init", "--media-dir", str(media_dir)])
@@ -59,7 +59,7 @@ def test_run_init_creates_media_dir_and_prints_command(
     assert media_dir.is_dir()
     output = capsys.readouterr().out
     assert str(media_dir.resolve()) in output
-    assert "magpie-wan-service" in output
+    assert "magpie-videogen-service" in output
 
 
 def test_run_init_quotes_posix_media_path(
@@ -68,7 +68,7 @@ def test_run_init_quotes_posix_media_path(
     media_dir = tmp_path / "$literal 'quoted'"
     command = cli._media_root_environment(media_dir, powershell=False)
     assert shlex.split(command) == [
-        f"WAN_MEDIA_ROOTS={media_dir}",
+        f"VIDEOGEN_MEDIA_ROOTS={media_dir}",
     ]
 
 
@@ -77,7 +77,7 @@ def test_run_init_quotes_powershell_media_path(
 ) -> None:
     media_dir = tmp_path / "O'Brien $HOME"
     command = cli._media_root_environment(media_dir, powershell=True)
-    expected = "$env:WAN_MEDIA_ROOTS = '" + str(media_dir).replace("'", "''") + "'"
+    expected = "$env:VIDEOGEN_MEDIA_ROOTS = '" + str(media_dir).replace("'", "''") + "'"
     assert command == expected
 
 
