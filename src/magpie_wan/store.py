@@ -132,6 +132,11 @@ class JobStore:
                     (account, account),
                 )
 
+    def account_known(self, account):
+        with self._connect() as db:
+            row = db.execute("SELECT 1 FROM accounts WHERE id=?", (account,)).fetchone()
+        return row is not None
+
     def verify_identity(self, account, identity, *, bind_legacy=False):
         with self._connect() as db:
             # Serialize first-time binding across workers; one login cannot serve two queues.
@@ -216,6 +221,30 @@ class JobStore:
                 ACTIVE_STATES,
             ).fetchall()
         counts = {account: 0 for account in accounts}
+        counts.update({row["account"]: row["n"] for row in rows})
+        return counts
+
+    def browser_accounts(self):
+        """Accounts with work that actually needs a live browser session."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT account FROM jobs
+                WHERE status IN ('queued','uploading','submitting','in_progress','download_pending')"""
+            ).fetchall()
+        return {row["account"] for row in rows}
+
+    def browser_counts(self, accounts):
+        counts = {account: 0 for account in accounts}
+        if not accounts:
+            return counts
+        placeholders = ",".join("?" for _ in accounts)
+        with self._connect() as db:
+            rows = db.execute(
+                f"""SELECT account, COUNT(*) AS n FROM jobs
+                WHERE status IN ('queued','uploading','submitting','in_progress','download_pending')
+                AND account IN ({placeholders}) GROUP BY account""",
+                tuple(accounts),
+            ).fetchall()
         counts.update({row["account"]: row["n"] for row in rows})
         return counts
 

@@ -13,12 +13,14 @@ import json
 import math
 import os
 import re
+import signal
 import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -62,9 +64,29 @@ from .validation import (
     validate_accounts,
 )
 
+REGISTRY_VERSION = 2
+_PROCESS_SCAN_POPEN = subprocess.Popen
+
+
+def _setting(value, name, default, cast, minimum=None):
+    if value is None:
+        value = os.environ.get(name, default)
+    try:
+        result = cast(value)
+    except (TypeError, ValueError) as exc:
+        raise ServiceError(f"{name} must be a valid {cast.__name__}") from exc
+    if minimum is not None and result < minimum:
+        raise ServiceError(f"{name} must be at least {minimum}")
+    return result
+
 
 class WanService:
-    def __init__(self, *, data_dir=None, accounts=None, media_roots=None, poll_seconds=15):
+    def __init__(
+        self, *, data_dir=None, accounts=None, media_roots=None, poll_seconds=15,
+        idle_seconds=None, max_browsers=None, watchdog_seconds=None,
+        browser_cpu_percent=None, browser_cpu_samples=None, worker_hung_seconds=None,
+        routing_refresh_seconds=None,
+    ):
         account_urls = accounts if accounts is not None else parse_accounts()
         configured_accounts = set(account_urls) if isinstance(account_urls, dict) else {
             ms_provider.account_label(index) for index in range(len(account_urls))
@@ -80,20 +102,32 @@ class WanService:
         )
         if not configured_roots:
             raise ServiceError("WAN_MEDIA_ROOTS must contain at least one directory")
+        self._configured_accounts = frozenset(configured_accounts)
         self.store = JobStore(data_dir or default_data_dir())
         registry_path = self.store.data_dir / "browser-accounts.json"
+        self._enabled_accounts = set(configured_accounts)
         try:
             saved_accounts = json.loads(registry_path.read_text(encoding="utf-8"))
             if not isinstance(saved_accounts, dict):
                 raise ServiceError("Saved browser account registry is invalid")
+            registry = self._parse_browser_registry(saved_accounts)
+            registry_urls = {account: entry["url"] for account, entry in registry.items()}
+            if registry_urls:
+                validate_accounts(registry_urls)
             configured_ports = {
                 urlsplit(url).port for url in self.account_urls.values()
                 if urlsplit(url).port is not None
             }
-            for account, url in (validate_accounts(saved_accounts) if saved_accounts else {}).items():
+            for account, entry in registry.items():
+                url = entry["url"]
                 if account in self.account_urls and (self.store.data_dir / "browser-profiles" / account).is_dir():
                     # The registry contains the last dynamically allocated port.
                     # A configured managed account will receive a new port at start.
+                    if entry["explicit"]:
+                        if entry["enabled"]:
+                            self._enabled_accounts.add(account)
+                        else:
+                            self._enabled_accounts.discard(account)
                     continue
                 if account in self.account_urls and self.account_urls[account] != url:
                     raise ServiceError(f"Saved browser account conflicts with configured account {account}")
@@ -105,6 +139,11 @@ class WanService:
                 self.account_urls.setdefault(account, url)
                 if account not in configured_accounts:
                     configured_ports.add(urlsplit(url).port)
+                if entry["explicit"]:
+                    if entry["enabled"]:
+                        self._enabled_accounts.add(account)
+                    else:
+                        self._enabled_accounts.discard(account)
         except FileNotFoundError:
             pass
         except (json.JSONDecodeError, TypeError) as exc:
@@ -119,6 +158,7 @@ class WanService:
             if (self.store.data_dir / "browser-profiles" / account).is_dir()
         }
         self._startup_accounts = configured_accounts - managed_accounts
+        self._enabled_accounts &= set(self.account_urls)
         lock_path = self.store.data_dir / ".service.lock"
         self._service_lock = lock_path.open("a+b")
         os.chmod(lock_path, 0o600)
@@ -139,15 +179,52 @@ class WanService:
         self._profile_lock = threading.Lock()
         self._accounts_lock = threading.RLock()
         self._submit_lock = threading.Lock()
+        self._browser_lock = threading.RLock()
+        self._process_state_lock = threading.RLock()
         self._browser_processes = {}
         self._browser_modes = {}
         self._pending_accounts = set()
         self._account_unavailable_since = {}
         self._account_operations = {account: threading.Lock() for account in self.accounts}
+        self._account_stop_events = {account: threading.Event() for account in self.accounts}
+        self._account_wakeups = {account: threading.Event() for account in self.accounts}
+        self._worker_threads = {}
+        self._worker_heartbeats = {}
+        self._last_busy_at = {account: time.monotonic() for account in self.accounts}
+        self._slot_condition = threading.Condition(self._accounts_lock)
+        self._account_slots = set()
+        self._browser_watchdog_state = {}
+        self._browser_state_path = self.store.data_dir / "browser-processes.json"
+        self._profiles_dir = self.store.data_dir / "browser-profiles"
+        self._running = False
+        self._supervisor_thread = None
+        self._watchdog_thread = None
+        self.idle_seconds = _setting(
+            idle_seconds, "WAN_SERVICE_IDLE_SECONDS", "120", float, 0,
+        )
+        self.max_browsers = _setting(
+            max_browsers, "WAN_SERVICE_MAX_BROWSERS", "2", int, 1,
+        )
+        self.watchdog_seconds = _setting(
+            watchdog_seconds, "WAN_SERVICE_WATCHDOG_SECONDS", "30", float, 0.01,
+        )
+        self.browser_cpu_percent = _setting(
+            browser_cpu_percent, "WAN_SERVICE_BROWSER_CPU_PERCENT", "80", float, 1,
+        )
+        self.browser_cpu_samples = _setting(
+            browser_cpu_samples, "WAN_SERVICE_BROWSER_CPU_SAMPLES", "3", int, 1,
+        )
+        self.worker_hung_seconds = _setting(
+            worker_hung_seconds, "WAN_SERVICE_WORKER_HUNG_SECONDS", "600", float, 1,
+        )
+        self.routing_refresh_seconds = _setting(
+            routing_refresh_seconds, "WAN_SERVICE_ROUTING_REFRESH_SECONDS", "5", float, 0,
+        )
         self.account_profiles = {
             account: {
                 "id": account, "label": account, "balance": None,
-                "status": "connecting", "checked_at": None,
+                "status": "connecting" if account in self._enabled_accounts else "disabled",
+                "checked_at": None, "enabled": account in self._enabled_accounts,
                 "unit": "魔粒", "balance_error": None, "session_error": None,
             }
             for account in self.accounts
@@ -266,7 +343,7 @@ class WanService:
             self.account_profiles[account] = {
                 "id": account, "label": label, "balance": balance, "unit": "魔粒",
                 "status": "connected", "checked_at": time.time(), "balance_error": balance_error,
-                "session_error": None,
+                "session_error": None, "enabled": account in self._enabled_accounts,
             }
 
     def validate_frames(self, body):
@@ -278,6 +355,93 @@ class WanService:
                 _, width, height = _validate_frame(body[field], self.media_roots)
                 frames[field] = {"width": width, "height": height}
         return {"valid": True, "frames": frames}
+
+    def _schedulable_accounts(self):
+        return [
+            account for account in self.accounts
+            if account in self._enabled_accounts
+            and account not in self._pending_accounts
+            and not self.logins.is_active(account)
+        ]
+
+    def _fresh_available_accounts(self, eligible):
+        now = time.time()
+        with self._profile_lock:
+            profiles = {account: dict(self.account_profiles.get(account) or {}) for account in eligible}
+        available = []
+        for account in eligible:
+            profile = profiles.get(account) or {}
+            balance = profile.get("balance")
+            if (
+                profile.get("status") == "connected"
+                and profile.get("checked_at") is not None
+                and now - profile["checked_at"] <= 120
+                and isinstance(balance, (int, float))
+                and not isinstance(balance, bool)
+                and math.isfinite(balance)
+                and balance > 0
+            ):
+                available.append(account)
+        return available, profiles
+
+    def _known_balances(self, eligible):
+        with self._profile_lock:
+            return any(
+                (self.account_profiles.get(account) or {}).get("balance") is not None
+                for account in eligible
+            )
+
+    def _refresh_routing_accounts(self, eligible):
+        """Wake enabled accounts long enough to refresh stale balances before routing."""
+        if not self._running or not eligible or self.routing_refresh_seconds <= 0:
+            return False
+        for account in eligible:
+            self._wake_account(account)
+        deadline = time.monotonic() + self.routing_refresh_seconds
+        while not self.stop_event.is_set():
+            available, _ = self._fresh_available_accounts(eligible)
+            if available:
+                return True
+            if time.monotonic() >= deadline:
+                # The refresh was attempted; callers may fall back to the last
+                # known positive balance when the lazy browser launch is slow.
+                return True
+            self.stop_event.wait(min(0.1, self.routing_refresh_seconds))
+        return False
+
+    def _account_profile_fresh(self, account):
+        with self._profile_lock:
+            profile = dict(self.account_profiles.get(account) or {})
+        return (
+            profile.get("status") == "connected"
+            and profile.get("checked_at") is not None
+            and time.time() - profile["checked_at"] <= 120
+        )
+
+    def _await_account_online(self, account):
+        if not self._running or self._account_profile_fresh(account):
+            return
+        self._wake_account(account)
+        deadline = time.monotonic() + max(2.0, self.routing_refresh_seconds)
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            if self._account_profile_fresh(account):
+                return
+            self.stop_event.wait(0.1)
+
+    def _connect_account(self, playwright, account):
+        managed = account not in self._startup_accounts
+        deadline = time.monotonic() + (15 if managed else 0)
+        while True:
+            try:
+                return ms_provider.connect(playwright, self.account_urls[account])
+            except Exception:
+                if (
+                    not managed
+                    or self.stop_event.is_set()
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                self.stop_event.wait(0.25)
 
     def submit(self, body, idempotency_header=None):
         # Selection and durable insertion are one scheduling operation.
@@ -400,6 +564,7 @@ class WanService:
                 )
                 if previous.get("generation_params") or advanced.intersection(body) or previous["input_fingerprint"] != legacy:
                     raise ServiceError("idempotency key was already used for different input", 409, "idempotency_conflict")
+            self._wake_account(previous["account"])
             return previous, False
 
         job_id = "wan_" + uuid.uuid4().hex
@@ -423,39 +588,98 @@ class WanService:
             routing, preferred_account, generation_params,
         )
 
-        eligible = [a for a in self.accounts if a not in self._pending_accounts and not self.logins.is_active(a)]
-        if requested_account and requested_account not in eligible or not requested_account and not eligible:
+        eligible = self._schedulable_accounts()
+        if requested_account is not None:
+            if requested_account in self._pending_accounts or self.logins.is_active(requested_account):
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise ServiceError("账号正在登录，请完成登录后再提交任务。", 409, "account_login_pending")
+            routing_accounts = [requested_account]
+        elif not eligible:
             shutil.rmtree(job_dir, ignore_errors=True)
-            raise ServiceError("账号正在登录，请完成登录后再提交任务。", 409, "account_login_pending")
-        counts = self.store.active_counts(eligible)
+            raise ServiceError(
+                "没有启用的账号，请先登录账号或启用已有账号。",
+                409, "no_enabled_account",
+            )
+        else:
+            routing_accounts = eligible
+        counts = self.store.active_counts(routing_accounts)
         if requested_account:
             account = requested_account
         elif routing is None:
             # Preserve the legacy HTTP API's queue-only scheduling.
-            account = min(eligible, key=lambda candidate: counts.get(candidate, 0))
+            account = min(routing_accounts, key=lambda candidate: counts.get(candidate, 0))
         else:
-            profiles = {p["id"]: p for p in self.account_snapshot()}
-            available = [
-                a for a in eligible
-                if profiles[a]["status"] == "connected"
-                and not profiles[a]["stale"]
-                and isinstance(profiles[a]["balance"], (int, float))
-                and not isinstance(profiles[a]["balance"], bool)
-                and math.isfinite(profiles[a]["balance"])
-                and profiles[a]["balance"] > 0
-            ]
-            if not available:
-                shutil.rmtree(job_dir, ignore_errors=True)
-                raise ServiceError("没有余额有效且已登录的账号，请刷新余额或重新登录。", 409, "no_available_account")
-            if routing == "preferred":
-                account = preferred_account or available[0]
-                if account not in available:
+            available, profiles = self._fresh_available_accounts(routing_accounts)
+            refreshed = False
+            now = time.time()
+            stale_connected = any(
+                (profiles.get(account) or {}).get("status") == "connected"
+                and (
+                    (profiles.get(account) or {}).get("checked_at") is None
+                    or now - (profiles.get(account) or {})["checked_at"] > 120
+                )
+                for account in routing_accounts
+            )
+            if not available and stale_connected:
+                refreshed = self._refresh_routing_accounts(routing_accounts)
+                if refreshed:
+                    available, profiles = self._fresh_available_accounts(routing_accounts)
+            known_balance = self._known_balances(routing_accounts)
+            if available:
+                if routing == "preferred":
+                    account = preferred_account or available[0]
+                    if account not in available:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        raise ServiceError(
+                            "首选账号当前不可用，请更换首选账号或使用均衡模式。",
+                            409, "preferred_account_unavailable",
+                        )
+                else:
+                    # Equivalent to a max-heap top; do not invent deductions before
+                    # ModelScope reports the actual available wallet balance.
+                    account = min(available, key=lambda a: (-profiles[a]["balance"], counts[a], a))
+            elif not known_balance:
+                # A cold registry has no wallet snapshot to compare. Queue on the
+                # enabled account with the shortest queue; the worker will refresh
+                # the real balance as soon as the lazy browser comes up.
+                if routing == "preferred":
+                    account = preferred_account or routing_accounts[0]
+                    if account not in routing_accounts:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
+                else:
+                    account = min(routing_accounts, key=lambda a: (counts.get(a, 0), a))
+            elif refreshed:
+                # A refresh attempt raced with a slow browser launch. Prefer the
+                # last known positive balance over rejecting an otherwise valid job.
+                stale_positive = [
+                    a for a in routing_accounts
+                    if (profiles.get(a) or {}).get("status") == "connected"
+                    and isinstance((profiles.get(a) or {}).get("balance"), (int, float))
+                    and not isinstance((profiles.get(a) or {}).get("balance"), bool)
+                    and math.isfinite((profiles.get(a) or {})["balance"])
+                    and (profiles.get(a) or {})["balance"] > 0
+                ]
+                if stale_positive:
+                    if routing == "preferred":
+                        account = preferred_account or stale_positive[0]
+                        if account not in stale_positive:
+                            shutil.rmtree(job_dir, ignore_errors=True)
+                            raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
+                    else:
+                        account = max(
+                            stale_positive,
+                            key=lambda a: (profiles[a]["balance"], -counts.get(a, 0)),
+                        )
+                else:
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    raise ServiceError("没有余额有效且已登录的账号，请刷新余额或重新登录。", 409, "no_available_account")
+            else:
+                if routing == "preferred" and preferred_account is not None:
                     shutil.rmtree(job_dir, ignore_errors=True)
                     raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
-            else:
-                # Equivalent to a max-heap top; do not invent deductions before
-                # ModelScope reports the actual available wallet balance.
-                account = min(available, key=lambda a: (-profiles[a]["balance"], counts[a], a))
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise ServiceError("没有余额有效且已登录的账号，请刷新余额或重新登录。", 409, "no_available_account")
         input_metadata = {}
         for role, path, w, h in (
             ("first_frame", first_path, source_w if first_path else None, source_h if first_path else None),
@@ -497,8 +721,10 @@ class WanService:
             shutil.rmtree(job_dir, ignore_errors=True)
             previous = self.store.get_by_idempotency(idempotency_key)
             if previous and previous["input_fingerprint"] == stored_fingerprint:
+                self._wake_account(previous["account"])
                 return previous, False
             raise ServiceError("could not create job because the idempotency key is already in use", 409, "idempotency_conflict")
+        self._wake_account(account)
         return self.store.get(job_id), True
 
     def public_job(self, job, base_path="/v1/videos"):
@@ -714,6 +940,7 @@ class WanService:
                     if target in self._pending_accounts or self.logins.is_active(target) or p["status"] != "connected" or p["stale"]:
                         raise ServiceError("目标账号当前不可用。", 409, "account_unavailable")
                     self.store.update(job_id, account=target, error=None)
+                    self._wake_account(target)
                 else:
                     self.store.update(
                         job_id,
@@ -721,6 +948,8 @@ class WanService:
                         completed_at=time.time() if action == "cancel" else None,
                         error=None,
                     )
+                    if action == "resume":
+                        self._wake_account(self.store.get(job_id)["account"])
                 return self.store.get(job_id)
             finally:
                 operation.release()
@@ -737,9 +966,31 @@ class WanService:
             "service_version": __version__,
             "protocol_version": PROTOCOL_VERSION,
             "workers": [
-                {"account": a, "alive": any(w.name == f"wan-worker-{a}" and w.is_alive() for w in self.workers)}
+                {
+                    "account": a,
+                    "alive": bool(
+                        self._worker_threads.get(a) is not None
+                        and self._worker_threads[a].is_alive()
+                    ),
+                }
                 for a in self.accounts
             ],
+            "browsers": [
+                {
+                    "account": account,
+                    "pid": self._real_pid(getattr(process, "pid", None)),
+                    "headless": self._browser_modes.get(account),
+                }
+                for account, process in self._browser_processes.items()
+            ],
+            "browser_limits": {
+                "max_browsers": self.max_browsers,
+                "idle_seconds": self.idle_seconds,
+                "watchdog_seconds": self.watchdog_seconds,
+                "browser_cpu_percent": self.browser_cpu_percent,
+                "browser_cpu_samples": self.browser_cpu_samples,
+                "worker_hung_seconds": self.worker_hung_seconds,
+            },
             "accounts": accounts,
             "media_roots": [{"path": str(p), "exists": p.is_dir()} for p in self.media_roots],
             "affected_jobs": [dict(r) for r in rows if r["account"] in unhealthy or r["status"] == "unknown_submission"],
@@ -779,17 +1030,20 @@ class WanService:
     def provider_query(self, body, *, catalog=False):
         """Short read/quote operations, serialized with the original account worker."""
         account = body.get("account") or next(
-            (a for a in self.accounts if self.account_snapshot(a)["status"] == "connected"), None
-        )
+            (
+                a for a in self._schedulable_accounts()
+                if self.account_snapshot(a)["status"] == "connected"
+            ), None
+        ) or next(iter(self._schedulable_accounts()), None)
         if account not in self.accounts or self.logins.is_active(account):
             raise ServiceError("No connected ModelScope account is available", 409)
+        self._await_account_online(account)
         lock = self._account_operations[account]
         if not lock.acquire(timeout=1):
             raise ServiceError("Account is busy uploading/submitting; retry shortly", 409)
         try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as playwright:
-                ms = ms_provider.connect(playwright, self.account_urls[account])
+            with self._playwright_session(account) as playwright:
+                ms = self._connect_account(playwright, account)
                 self.store.verify_identity(account, ms.identity())
                 if catalog:
                     model = self._normalize_model(body.get("model", "minimax-h3"))
@@ -845,35 +1099,594 @@ class WanService:
         else:
             raise ServiceError("provide provider_task_id, or set confirm_no_task=true after checking ModelScope")
         self.store.record_event(job_id, "reconciled", resolution="linked_task" if provider_task_id else "confirmed_no_task")
+        self._wake_account(self.store.get(job_id)["account"])
         return self.store.get(job_id)
 
-    def start(self):
-        for account in self.accounts:
-            if account not in self._startup_accounts:
-                self._ensure_managed_browser(account)
-            self._start_account_worker(account)
-
-    def _start_account_worker(self, account):
-        with self._accounts_lock:
-            if any(worker.name == f"wan-worker-{self.account_labels[account]}" and worker.is_alive() for worker in self.workers):
-                return
-            worker = threading.Thread(
-                target=self._worker, args=(account,), daemon=True,
-                name=f"wan-worker-{self.account_labels[account]}",
+    @staticmethod
+    def _parse_browser_registry(payload):
+        accounts = payload
+        candidate = payload.get("accounts")
+        if (
+            isinstance(candidate, dict)
+            and (
+                "version" in payload
+                or all(isinstance(value, dict) for value in candidate.values())
             )
-            worker.start()
-            self.workers.append(worker)
+        ):
+            accounts = candidate
+        if not isinstance(accounts, dict):
+            raise ServiceError("Saved browser account registry is invalid")
+        parsed = {}
+        for account, value in accounts.items():
+            if not isinstance(account, str):
+                raise ServiceError("Saved browser account registry is invalid")
+            if isinstance(value, str):
+                # Historical flat registries carry no enablement decision. They
+                # remain available for active-job recovery and login reuse, but
+                # must never be launched just because a profile still exists.
+                parsed[account] = {"url": value, "enabled": False, "explicit": False}
+                continue
+            if not isinstance(value, dict) or not isinstance(value.get("url"), str):
+                raise ServiceError("Saved browser account registry is invalid")
+            parsed[account] = {
+                "url": value["url"],
+                "enabled": value.get("enabled") is True,
+                "explicit": "enabled" in value,
+            }
+        return parsed
 
     def _save_browser_accounts(self):
         registry_path = self.store.data_dir / "browser-accounts.json"
         saved = {
-            key: value for key, value in self.account_urls.items()
-            if key not in self._startup_accounts and key not in self._pending_accounts
+            account: {
+                "url": url,
+                "enabled": account in self._enabled_accounts,
+            }
+            for account, url in self.account_urls.items()
+            if account not in self._startup_accounts and account not in self._pending_accounts
         }
+        payload = {"version": REGISTRY_VERSION, "accounts": saved} if saved else {}
         temp = registry_path.with_suffix(".json.partial")
-        temp.write_text(json.dumps(saved, sort_keys=True), encoding="utf-8")
+        temp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         os.chmod(temp, 0o600)
         temp.replace(registry_path)
+
+    def _read_process_state(self):
+        with self._process_state_lock:
+            try:
+                payload = json.loads(self._browser_state_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError):
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        browsers = payload.get("browsers")
+        drivers = payload.get("drivers")
+        return {
+            "browsers": browsers if isinstance(browsers, dict) else {},
+            "drivers": drivers if isinstance(drivers, dict) else {},
+        }
+
+    def _write_process_state(self, state):
+        with self._process_state_lock:
+            temp = self._browser_state_path.with_suffix(".json.partial")
+            temp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+            os.chmod(temp, 0o600)
+            temp.replace(self._browser_state_path)
+
+    @staticmethod
+    def _real_pid(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    def _record_browser_process(self, account, process, profile):
+        pid = self._real_pid(getattr(process, "pid", None))
+        if pid is None:
+            return
+        pgid = pid
+        if os.name != "nt":
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pass
+        with self._process_state_lock:
+            state = self._read_process_state()
+            state["browsers"][account] = {
+                "pid": pid, "pgid": pgid, "profile": str(profile),
+                "started_at": time.time(),
+            }
+            self._write_process_state(state)
+
+    def _clear_browser_process(self, account):
+        with self._process_state_lock:
+            state = self._read_process_state()
+            if account in state["browsers"]:
+                state["browsers"].pop(account, None)
+                self._write_process_state(state)
+
+    def _has_owned_browser(self, account):
+        return (
+            account in self._browser_processes
+            or account in self._read_process_state()["browsers"]
+        )
+
+    def _track_driver_process(self, account, pid):
+        pid = self._real_pid(pid)
+        if pid is None:
+            return
+        with self._process_state_lock:
+            state = self._read_process_state()
+            pids = {
+                value for value in state["drivers"].get(account, [])
+                if self._real_pid(value)
+            }
+            pids.add(pid)
+            state["drivers"][account] = sorted(pids)
+            self._write_process_state(state)
+
+    def _untrack_driver_process(self, account, pid):
+        pid = self._real_pid(pid)
+        if pid is None:
+            return
+        with self._process_state_lock:
+            state = self._read_process_state()
+            pids = {
+                value for value in state["drivers"].get(account, [])
+                if self._real_pid(value) and value != pid
+            }
+            if pids:
+                state["drivers"][account] = sorted(pids)
+            else:
+                state["drivers"].pop(account, None)
+            self._write_process_state(state)
+
+    def _run_ps(self, arguments):
+        process = None
+        try:
+            process = _PROCESS_SCAN_POPEN(
+                arguments, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, text=True,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            output, _ = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            if process is not None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            return ""
+        except Exception:
+            return ""
+        return output if process.returncode == 0 else ""
+
+    def _process_command(self, pid):
+        if os.name == "nt" or self._real_pid(pid) is None:
+            return ""
+        return self._run_ps(["ps", "-p", str(pid), "-o", "command="]).strip()
+
+    @staticmethod
+    def _group_alive(pgid):
+        if os.name == "nt" or pgid is None or pgid == os.getpgrp():
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
+    def _terminate_process_group(self, pgid, *, grace=5):
+        pgid = self._real_pid(pgid)
+        if pgid is None or os.name == "nt" or pgid == os.getpgrp():
+            return False
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and self._group_alive(pgid):
+            time.sleep(0.05)
+        if self._group_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self._group_alive(pgid):
+                time.sleep(0.05)
+        return True
+
+    @staticmethod
+    def _terminate_windows_tree(pid, *, force=True):
+        command = ["taskkill", "/PID", str(pid), "/T"]
+        if force:
+            command.append("/F")
+        try:
+            subprocess.run(
+                command, capture_output=True, timeout=10,
+                stdin=subprocess.DEVNULL, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _stop_browser(self, account):
+        with self._browser_lock:
+            process = self._browser_processes.pop(account, None)
+            self._browser_modes.pop(account, None)
+        self._browser_watchdog_state.pop(account, None)
+        recorded = self._read_process_state()["browsers"].get(account) or {}
+        pid = self._real_pid(getattr(process, "pid", None)) or self._real_pid(recorded.get("pid"))
+        pgid = self._real_pid(recorded.get("pgid")) or pid
+        if process is not None and process.poll() is None and pid is None:
+            # Lightweight test doubles and wrappers without a real process ID.
+            try:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif pid is not None:
+            if os.name == "nt":
+                self._terminate_windows_tree(pid)
+            else:
+                terminated = self._terminate_process_group(pgid)
+                if (
+                    not terminated
+                    and process is not None
+                    and process.poll() is None
+                ):
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+            if process is not None:
+                try:
+                    process.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+        self._clear_browser_process(account)
+
+    def _profile_process_groups(self):
+        if os.name == "nt":
+            return set()
+        groups = set()
+        marker = f"--user-data-dir={self._profiles_dir}"
+        for line in self._run_ps(["ps", "-axo", "pid=,pgid=,command="]).splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) != 3:
+                continue
+            pgid, command = self._real_pid(int(parts[1]) if parts[1].isdigit() else None), parts[2]
+            if pgid is not None and marker in command:
+                groups.add(pgid)
+        return groups
+
+    def _group_looks_like_plugin_browser(self, pgid, profile=None):
+        if os.name == "nt":
+            return False
+        profile = str(profile or "")
+        for line in self._run_ps(["ps", "-axo", "pgid=,command="]).splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) != pgid:
+                continue
+            command = parts[1]
+            if (profile and profile in command) or (
+                "--user-data-dir=" in command
+                and ("chrome" in command.lower() or "chromium" in command.lower())
+            ):
+                return True
+        return False
+
+    def _root_process(self, pid):
+        pid = self._real_pid(pid)
+        pgid = pid
+        if os.name != "nt" and pid is not None:
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pass
+        self._terminate_process_group(pgid)
+        if pid is not None and os.name != "nt":
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                pass
+        elif pid is not None:
+            self._terminate_windows_tree(pid)
+
+    def _kill_tracked_drivers(self, account):
+        with self._process_state_lock:
+            state = self._read_process_state()
+            remaining = []
+            for pid in state["drivers"].get(account, []):
+                pid = self._real_pid(pid)
+                if pid is None:
+                    continue
+                command = self._process_command(pid).lower()
+                if os.name == "nt" or (
+                    "playwright" in command and ("run-driver" in command or "cli.js" in command)
+                ):
+                    self._root_process(pid)
+                else:
+                    remaining.append(pid)
+            if remaining:
+                state["drivers"][account] = remaining
+            else:
+                state["drivers"].pop(account, None)
+            self._write_process_state(state)
+
+    def _reap_orphan_processes(self):
+        """Kill browsers/drivers left behind by a previous crash before launch."""
+        state = self._read_process_state()
+        groups = set()
+        for account, record in list(state["browsers"].items()):
+            if not isinstance(record, dict):
+                continue
+            profile = str(record.get("profile") or "")
+            try:
+                owned = Path(profile).resolve().parent == self._profiles_dir
+            except (OSError, ValueError):
+                owned = False
+            if not owned:
+                continue
+            pid = self._real_pid(record.get("pid"))
+            pgid = self._real_pid(record.get("pgid")) or pid
+            command = self._process_command(pid) if pid else ""
+            if os.name == "nt" and pid:
+                self._terminate_windows_tree(pid)
+            elif command and (profile in command or "--user-data-dir=" in command):
+                groups.add(pgid)
+            elif pgid and self._group_looks_like_plugin_browser(pgid, profile):
+                groups.add(pgid)
+        groups.update(self._profile_process_groups())
+        for pgid in sorted(group for group in groups if group):
+            self._terminate_process_group(pgid)
+        for account in list(state["drivers"]):
+            self._kill_tracked_drivers(account)
+        self._write_process_state({"browsers": {}, "drivers": {}})
+
+    def _start_supervisor(self):
+        supervisor = threading.Thread(
+            target=self._supervisor_loop, daemon=True, name="wan-browser-supervisor",
+        )
+        supervisor.start()
+        self._supervisor_thread = supervisor
+
+    def _supervisor_loop(self):
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(2):
+                break
+            try:
+                self._supervise_accounts()
+            except Exception:
+                print("WAN browser supervisor: transient scheduling failure", flush=True)
+
+    def _supervise_accounts(self):
+        if not self._running:
+            return
+        accounts = self.store.browser_accounts() & set(self.accounts)
+        for account in sorted(accounts):
+            self._wake_account(account)
+
+    def _start_watchdog(self):
+        watchdog = threading.Thread(
+            target=self._watchdog_loop, daemon=True, name="wan-browser-watchdog",
+        )
+        watchdog.start()
+        self._watchdog_thread = watchdog
+
+    def _watchdog_loop(self):
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(self.watchdog_seconds):
+                break
+            try:
+                self._watchdog_once()
+            except Exception:
+                print("WAN browser watchdog: transient check failure", flush=True)
+
+    def _watchdog_once(self):
+        now = time.monotonic()
+        browser_accounts = list(self._browser_processes)
+        watched_accounts = set(browser_accounts) | set(self._worker_threads)
+        counts = self.store.browser_counts(list(watched_accounts)) if watched_accounts else {}
+        recycle = set()
+        for account in browser_accounts:
+            process = self._browser_processes.get(account)
+            if process is None:
+                recycle.add(account)
+                continue
+            if process.poll() is not None:
+                recycle.add(account)
+                continue
+            pid = self._real_pid(getattr(process, "pid", None))
+            cpu = self._process_group_cpu(pid) if pid else None
+            sample = self._browser_watchdog_state.setdefault(
+                account, {"high_cpu_samples": 0, "last_cpu": None},
+            )
+            sample["last_cpu"] = cpu
+            if cpu is not None and cpu >= self.browser_cpu_percent:
+                sample["high_cpu_samples"] += 1
+            else:
+                sample["high_cpu_samples"] = 0
+            if (
+                sample["high_cpu_samples"] >= self.browser_cpu_samples
+                and not self._has_critical_job(account)
+                and not self.logins.is_active(account)
+            ):
+                print(
+                    f"WAN browser watchdog: recycling {account} at {cpu:.1f}% CPU",
+                    flush=True,
+                )
+                recycle.add(account)
+        workers = dict(self._worker_threads)
+        for account, worker in workers.items():
+            if not worker.is_alive():
+                continue
+            if self.logins.is_active(account):
+                continue
+            heartbeat = self._worker_heartbeats.get(account, now)
+            if now - heartbeat > self.worker_hung_seconds:
+                print(f"WAN browser watchdog: worker {account} is unresponsive", flush=True)
+                recycle.add(account)
+        for account in recycle:
+            self._browser_watchdog_state.pop(account, None)
+            self._account_stop_events.get(account, threading.Event()).set()
+            self._stop_browser(account)
+            self._kill_tracked_drivers(account)
+        for account in list(self._browser_processes):
+            if account in recycle:
+                continue
+            worker = self._worker_threads.get(account)
+            if (
+                not counts.get(account, 0)
+                and not self.logins.is_active(account)
+                and (worker is None or not worker.is_alive())
+            ):
+                self._stop_browser(account)
+
+    def _process_group_cpu(self, pgid):
+        if os.name == "nt" or self._real_pid(pgid) is None:
+            return None
+        total = 0.0
+        found = False
+        for line in self._run_ps(["ps", "-axo", "pgid=,pcpu="]).splitlines():
+            parts = line.strip().split()
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            if int(parts[0]) != pgid:
+                continue
+            try:
+                total += float(parts[1])
+                found = True
+            except ValueError:
+                continue
+        return total if found else None
+
+    def _has_critical_job(self, account):
+        return any(
+            job.get("status") in ("uploading", "submitting")
+            for job in self.store.account_jobs(account)
+        )
+
+    @contextmanager
+    def _playwright_session(self, account):
+        from playwright.sync_api import sync_playwright
+
+        manager = sync_playwright()
+        playwright = manager.start()
+        driver_pid = None
+        try:
+            client = getattr(manager, "_client", None)
+            transport = getattr(client, "_transport", None)
+            driver_pid = self._real_pid(getattr(getattr(transport, "_proc", None), "pid", None))
+            if driver_pid:
+                self._track_driver_process(account, driver_pid)
+            yield playwright
+        finally:
+            exited = False
+            try:
+                manager.__exit__(None, None, None)
+                exited = True
+            except Exception:
+                pass
+            if driver_pid and exited:
+                self._untrack_driver_process(account, driver_pid)
+
+    def start(self):
+        with self._accounts_lock:
+            if self._running:
+                return
+            self.stop_event.clear()
+            self._running = True
+        self._reap_orphan_processes()
+        self._start_supervisor()
+        self._start_watchdog()
+        self._supervise_accounts()
+
+    def _wake_account(self, account):
+        if account not in self.account_urls:
+            return
+        with self._accounts_lock:
+            self._account_wakeups.setdefault(account, threading.Event()).set()
+            if not self._running or self.stop_event.is_set():
+                return
+        self._start_account_worker(account)
+
+    def _start_account_worker(self, account):
+        with self._accounts_lock:
+            if account not in self.account_urls or self.stop_event.is_set():
+                return
+            wakeup = self._account_wakeups.setdefault(account, threading.Event())
+            wakeup.set()
+            existing = self._worker_threads.get(account)
+            if existing is not None and existing.is_alive():
+                return
+            stop_signal = threading.Event()
+            self._account_stop_events[account] = stop_signal
+            profile = self.account_profiles.get(account)
+            if profile is not None and profile.get("status") == "disabled":
+                profile["status"] = "connecting"
+            worker = threading.Thread(
+                target=self._worker, args=(account, stop_signal), daemon=True,
+                name=f"wan-worker-{self.account_labels.get(account, account)}",
+            )
+            self._worker_threads[account] = worker
+            self._worker_heartbeats[account] = time.monotonic()
+            self._last_busy_at[account] = time.monotonic()
+            self.workers = [item for item in self.workers if item.is_alive()]
+            self.workers.append(worker)
+            worker.start()
+
+    def _browser_work_count(self, account):
+        return self.store.browser_counts([account]).get(account, 0)
+
+    def _should_retire_worker(self, account, last_busy):
+        if self.logins.is_active(account) or self._browser_work_count(account):
+            return False
+        return (
+            account not in self._enabled_accounts
+            or time.monotonic() - last_busy >= self.idle_seconds
+        )
+
+    def _acquire_account_slot(self, account, stop_signal):
+        while not self.stop_event.is_set() and not stop_signal.is_set():
+            self._worker_heartbeats[account] = time.monotonic()
+            if self.logins.is_active(account) or self._should_retire_worker(
+                account, self._last_busy_at.get(account, time.monotonic()),
+            ):
+                return False
+            with self._slot_condition:
+                if account in self._account_slots:
+                    return True
+                if len(self._account_slots) < self.max_browsers:
+                    self._account_slots.add(account)
+                    return True
+                holders = [name for name in self._account_slots if name != account]
+            counts = self.store.browser_counts(holders) if holders else {}
+            idle = next((
+                holder for holder in sorted(holders, key=lambda name: self._last_busy_at.get(name, 0))
+                if not counts.get(holder, 0) and not self.logins.is_active(holder)
+            ), None)
+            if idle:
+                self._account_stop_events.get(idle, threading.Event()).set()
+                self._stop_browser(idle)
+                with self._slot_condition:
+                    self._slot_condition.notify_all()
+                stop_signal.wait(0.1)
+                continue
+            with self._slot_condition:
+                self._slot_condition.wait(0.5)
+        return False
+
+    def _release_account_slot(self, account):
+        with self._slot_condition:
+            self._account_slots.discard(account)
+            self._slot_condition.notify_all()
 
     def _ensure_managed_browser(self, account, *, headless=True):
         with self._accounts_lock:
@@ -884,12 +1697,15 @@ class WanService:
                 if self._browser_modes.get(account) == headless:
                     return
                 self._stop_browser(account)
+            elif process is not None:
+                self._stop_browser(account)
             executable = _browser_executable()
             if executable is None:
                 raise ServiceError("未找到 Chrome 或 Chromium。请先安装浏览器后重试。", 503, "browser_not_found")
-            profile = self.store.data_dir / "browser-profiles" / account
+            profile = self._profiles_dir / account
             if not profile.is_dir():
                 raise ServiceError("账号的浏览器目录不存在，请恢复原目录。", 409)
+            self._ensure_browser_capacity(account)
             # A managed endpoint is local and gets a new free port on each restart.
             excluded_ports = {
                 urlsplit(url).port for name, url in self.account_urls.items()
@@ -906,15 +1722,37 @@ class WanService:
                 "https://modelscope.cn",
             ]
             try:
-                self._browser_processes[account] = subprocess.Popen(
+                process = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=(os.name != "nt"),
                 )
+                self._browser_processes[account] = process
                 self._browser_modes[account] = headless
+                self._record_browser_process(account, process, profile)
             except OSError as exc:
                 raise ServiceError("无法启动登录浏览器，请重试。", 503, "browser_launch_failed") from exc
             self.account_urls[account] = f"http://127.0.0.1:{port}"
             self._save_browser_accounts()
+
+    def _ensure_browser_capacity(self, account):
+        alive = [
+            name for name, process in self._browser_processes.items()
+            if name != account and process is not None and process.poll() is None
+        ]
+        if len(alive) < self.max_browsers:
+            return
+        counts = self.store.browser_counts(alive)
+        idle = next((
+            name for name in sorted(alive, key=lambda item: self._last_busy_at.get(item, 0))
+            if not counts.get(name, 0) and not self.logins.is_active(name)
+        ), None)
+        if idle is not None:
+            self._stop_browser(idle)
+            return
+        raise ServiceError(
+            "并发浏览器数量已达上限，请等待现有视频任务完成。",
+            503, "browser_limit_reached",
+        )
 
     def launch_browser_account(self, *, pending=False, headless=True):
         executable = _browser_executable()
@@ -925,10 +1763,11 @@ class WanService:
             while (
                 f"account-{index}" in self.account_urls
                 or (self.store.data_dir / "browser-profiles" / f"account-{index}").exists()
+                or self.store.account_known(f"account-{index}")
             ):
                 index += 1
             account = f"account-{index}"
-            profile_dir = self.store.data_dir / "browser-profiles" / account
+            profile_dir = self._profiles_dir / account
             profile_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
             profile_dir.chmod(0o700)
             self._pending_accounts.add(account)
@@ -936,11 +1775,15 @@ class WanService:
             self.accounts.append(account)
             self.account_labels[account] = account
             self._account_operations[account] = threading.Lock()
+            self._account_stop_events[account] = threading.Event()
+            self._account_wakeups[account] = threading.Event()
+            self._last_busy_at[account] = time.monotonic()
             self.store.configure_accounts([account])
             with self._profile_lock:
                 self.account_profiles[account] = {
                     "id": account, "label": account, "balance": None, "unit": "魔粒",
                     "status": "connecting", "checked_at": None, "balance_error": None,
+                    "enabled": False,
                     "session_error": "请在登录页面中完成 ModelScope 登录。",
                 }
             try:
@@ -955,8 +1798,14 @@ class WanService:
     def activate_browser_account(self, account):
         with self._accounts_lock:
             self._pending_accounts.discard(account)
+            self._enabled_accounts.add(account)
+            with self._profile_lock:
+                profile = self.account_profiles.get(account)
+                if profile is not None:
+                    profile["enabled"] = True
+                    profile["session_error"] = None
             self._save_browser_accounts()
-            self._start_account_worker(account)
+        self._start_account_worker(account)
 
     def discard_pending_account(self, account):
         with self._accounts_lock:
@@ -964,96 +1813,234 @@ class WanService:
                 return
             self._stop_browser(account)
             self._pending_accounts.remove(account)
+            self._enabled_accounts.discard(account)
             self.accounts.remove(account)
             self.account_urls.pop(account, None)
             self.account_labels.pop(account, None)
+            self._account_operations.pop(account, None)
+            self._account_stop_events.pop(account, None)
+            self._account_wakeups.pop(account, None)
+            self._last_busy_at.pop(account, None)
             with self._profile_lock:
                 self.account_profiles.pop(account, None)
             with self.store._connect() as db:
                 db.execute("DELETE FROM accounts WHERE id=?", (account,))
-            shutil.rmtree(self.store.data_dir / "browser-profiles" / account, ignore_errors=True)
+            shutil.rmtree(self._profiles_dir / account, ignore_errors=True)
+            self._save_browser_accounts()
 
-    def _stop_browser(self, account):
-        process = self._browser_processes.pop(account, None)
-        self._browser_modes.pop(account, None)
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+    def set_account_enabled(self, account, enabled):
+        if not isinstance(enabled, bool):
+            raise ServiceError("enabled must be a boolean")
+        with self._accounts_lock:
+            if account not in self.account_urls:
+                raise ServiceError("Account not found.", 404, "not_found_error")
+            if enabled:
+                self._enabled_accounts.add(account)
+            else:
+                self._enabled_accounts.discard(account)
+            with self._profile_lock:
+                profile = self.account_profiles.get(account)
+                if profile is not None:
+                    profile["enabled"] = enabled
+                    if enabled and profile.get("status") == "disabled":
+                        profile["status"] = "connecting"
+                        profile["session_error"] = None
+                    elif not enabled and not self._browser_work_count(account):
+                        profile["status"] = "disabled"
+                        profile["session_error"] = "此账号已停用，不会因历史 Profile 自动启动。"
+            self._save_browser_accounts()
+            if not enabled and not self._browser_work_count(account) and not self.logins.is_active(account):
+                self._account_stop_events.get(account, threading.Event()).set()
+        if not enabled and not self._browser_work_count(account) and not self.logins.is_active(account):
+            self._stop_browser(account)
+        elif self._running and self._browser_work_count(account):
+            self._wake_account(account)
+        return self.account_snapshot(account)
+
+    def forget_browser_account(self, account, *, delete_profile=False):
+        with self._accounts_lock:
+            if account not in self.account_urls:
+                raise ServiceError("Account not found.", 404, "not_found_error")
+            if account in self._configured_accounts:
+                raise ServiceError(
+                    "此账号由启动配置提供，请从配置中移除后再淘汰。",
+                    409, "configured_account",
+                )
+            if self.logins.is_active(account):
+                raise ServiceError("账号正在登录，暂不能淘汰。", 409, "account_busy")
+            if self.store.active_counts([account]).get(account, 0):
+                raise ServiceError("账号仍有未完成任务，暂不能淘汰。", 409, "account_busy")
+            self._account_stop_events.get(account, threading.Event()).set()
+            worker = self._worker_threads.pop(account, None)
+            self._stop_browser(account)
+            self._release_account_slot(account)
+            self._enabled_accounts.discard(account)
+            self.accounts = [item for item in self.accounts if item != account]
+            self.account_urls.pop(account, None)
+            self.account_labels.pop(account, None)
+            self._account_operations.pop(account, None)
+            self._account_stop_events.pop(account, None)
+            self._account_wakeups.pop(account, None)
+            self._last_busy_at.pop(account, None)
+            self._worker_heartbeats.pop(account, None)
+            with self._profile_lock:
+                self.account_profiles.pop(account, None)
+            self._save_browser_accounts()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=3)
+        if delete_profile:
+            shutil.rmtree(self._profiles_dir / account, ignore_errors=True)
+        return {
+            "id": account,
+            "removed": True,
+            "profile_retained": not delete_profile and (self._profiles_dir / account).is_dir(),
+        }
+
+    remove_browser_account = forget_browser_account
 
     def stop(self):
+        with self._accounts_lock:
+            self._running = False
         self.stop_event.set()
+        with self._accounts_lock:
+            for stop_signal in self._account_stop_events.values():
+                stop_signal.set()
+            self._slot_condition.notify_all()
         self.logins.close()
         for account in list(self._browser_processes):
             self._stop_browser(account)
-        for worker in self.workers:
-            worker.join(timeout=3)
-        self._service_lock.close()
+        deadline = time.monotonic() + 8
+        for worker in list(self.workers):
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+        for thread in (self._supervisor_thread, self._watchdog_thread):
+            if thread is not None:
+                thread.join(timeout=max(0, deadline - time.monotonic()))
+        self._reap_orphan_processes()
+        if not self._service_lock.closed:
+            self._service_lock.close()
 
-    def _worker(self, account):
-        while not self.stop_event.is_set():
-            try:
-                from playwright.sync_api import sync_playwright
-
-                with sync_playwright() as playwright:
-                    if self.logins.is_active(account):
-                        self.stop_event.wait(1)
-                        continue
-                    if account not in self._startup_accounts:
-                        self._ensure_managed_browser(account)
-                    with self._account_operations[account]:
+    def _worker(self, account, stop_signal):
+        current = threading.current_thread()
+        last_busy = time.monotonic()
+        self._last_busy_at[account] = last_busy
+        try:
+            while not self.stop_event.is_set() and not stop_signal.is_set():
+                if self.logins.is_active(account):
+                    self._worker_heartbeats[account] = time.monotonic()
+                    stop_signal.wait(0.5)
+                    continue
+                if self._should_retire_worker(account, last_busy):
+                    break
+                if not self._acquire_account_slot(account, stop_signal):
+                    break
+                try:
+                    with self._playwright_session(account) as playwright:
+                        if self.stop_event.is_set() or stop_signal.is_set():
+                            break
                         if self.logins.is_active(account):
+                            stop_signal.wait(0.5)
                             continue
-                        ms = ms_provider.connect(playwright, self.account_urls[account])
-                    refreshed_at = 0
-                    while not self.stop_event.is_set():
+                        if account not in self._startup_accounts:
+                            self._ensure_managed_browser(account)
                         with self._account_operations[account]:
                             if self.logins.is_active(account):
+                                continue
+                            ms = self._connect_account(playwright, account)
+                        refreshed_at = 0.0
+                        while not self.stop_event.is_set() and not stop_signal.is_set():
+                            now = time.monotonic()
+                            self._worker_heartbeats[account] = now
+                            if self.logins.is_active(account):
                                 break
-                            self.store.verify_identity(account, ms.identity())
-                            if time.monotonic() - refreshed_at >= 60:
-                                self._refresh_account(ms, account)
-                                refreshed_at = time.monotonic()
-                            job = self.store.next_for_account(account)
-                            if job:
-                                if job["status"] == "queued":
-                                    self._submit_job(ms, job)
-                                elif job["status"] == "download_pending":
-                                    if job.get("provider_url"):
+                            job = None
+                            with self._account_operations[account]:
+                                if self.logins.is_active(account):
+                                    break
+                                job = self.store.next_for_account(account)
+                                if job is not None:
+                                    self.store.verify_identity(account, ms.identity())
+                                    if now - refreshed_at >= 60:
+                                        self._refresh_account(ms, account)
+                                        refreshed_at = now
+                                    if job["status"] == "queued":
+                                        self._submit_job(ms, job)
+                                    elif job["status"] == "download_pending" and job.get("provider_url"):
                                         self._download_job(job)
                                     else:
                                         self._poll_job(ms, job)
-                                else:
-                                    self._poll_job(ms, job)
-                                current = self.store.get(job["id"])
-                                if job["status"] == "queued" or current["status"] in ("completed", "failed"):
-                                    refreshed_at = 0  # Refresh after submission or completion.
-                        self.stop_event.wait(self.poll_seconds)
-            except (Exception, SystemExit) as exc:
-                with self._profile_lock:
-                    self._account_unavailable_since.setdefault(account, time.time())
-                    detail = str(exc) if isinstance(exc, RuntimeError) and "ModelScope" in str(exc) else None
-                    if isinstance(exc, ServiceError) and exc.code == "account_identity_mismatch":
-                        detail = f"{account} 的浏览器登录身份与原绑定不一致，请重新登录此账号的原 ModelScope 身份。"
-                    self.account_profiles[account] = {
-                        "id": account,
-                        "label": self.account_profiles[account].get("label") or account,
-                        "balance": None, "unit": "魔粒",
-                        "status": "blocked" if isinstance(exc, ServiceError) else "unavailable",
-                        "checked_at": time.time(), "balance_error": None,
-                        "session_error": detail or "请检查浏览器登录、本机服务和账号绑定",
-                    }
-                if isinstance(exc, ServiceError) and exc.code in (
-                    "account_identity_mismatch", "account_binding_required", "duplicate_account_identity",
-                ):
-                    job = self.store.next_for_account(account)
-                    if job:
-                        self.store.update(job["id"], error=str(exc))
-                print(f"WAN worker {self.account_labels[account]}: {type(exc).__name__}", flush=True)
-                self.stop_event.wait(self.poll_seconds)
+                                    current_job = self.store.get(job["id"])
+                                    if job["status"] == "queued" or current_job["status"] in ("completed", "failed"):
+                                        refreshed_at = 0.0
+                                    last_busy = time.monotonic()
+                                    self._last_busy_at[account] = last_busy
+                                elif refreshed_at == 0.0:
+                                    # Refresh exactly once after login/wakeup, then
+                                    # let an idle browser sit without API traffic.
+                                    self.store.verify_identity(account, ms.identity())
+                                    self._refresh_account(ms, account)
+                                    refreshed_at = now
+                            if job is None:
+                                if self._should_retire_worker(account, last_busy):
+                                    break
+                                wait_for = max(0.1, min(1.0, self.idle_seconds or 0.1))
+                            else:
+                                wait_for = self.poll_seconds
+                            wakeup = self._account_wakeups.setdefault(account, threading.Event())
+                            wakeup.wait(wait_for)
+                            wakeup.clear()
+                finally:
+                    if (
+                        account not in self._startup_accounts
+                        and not self.logins.is_active(account)
+                        and self._has_owned_browser(account)
+                    ):
+                        self._stop_browser(account)
+                    self._release_account_slot(account)
+                if self._should_retire_worker(account, last_busy):
+                    break
+        except (Exception, SystemExit) as exc:
+            with self._profile_lock:
+                profile = self.account_profiles.get(account)
+                self._account_unavailable_since.setdefault(account, time.time())
+                detail = str(exc) if isinstance(exc, RuntimeError) and "ModelScope" in str(exc) else None
+                if isinstance(exc, ServiceError) and exc.code == "account_identity_mismatch":
+                    detail = f"{account} 的浏览器登录身份与原绑定不一致，请重新登录此账号的原 ModelScope 身份。"
+                self.account_profiles[account] = {
+                    "id": account,
+                    "label": (profile or {}).get("label") or account,
+                    "balance": None, "unit": "魔粒",
+                    "status": "blocked" if isinstance(exc, ServiceError) else "unavailable",
+                    "checked_at": time.time(), "balance_error": None,
+                    "enabled": account in self._enabled_accounts,
+                    "session_error": detail or "请检查浏览器登录、本机服务和账号绑定",
+                }
+            if isinstance(exc, ServiceError) and exc.code in (
+                "account_identity_mismatch", "account_binding_required", "duplicate_account_identity",
+            ):
+                job = self.store.next_for_account(account)
+                if job:
+                    self.store.update(job["id"], error=str(exc))
+            print(f"WAN worker {self.account_labels.get(account, account)}: {type(exc).__name__}", flush=True)
+            self.stop_event.wait(min(self.poll_seconds, 15))
+        finally:
+            if (
+                account not in self._startup_accounts
+                and not self.logins.is_active(account)
+                and self._has_owned_browser(account)
+            ):
+                self._stop_browser(account)
+            self._release_account_slot(account)
+            self._worker_heartbeats.pop(account, None)
+            with self._accounts_lock:
+                if self._worker_threads.get(account) is current:
+                    self._worker_threads.pop(account, None)
+                self.workers = [worker for worker in self.workers if worker is not current]
+            if (
+                not self.stop_event.is_set()
+                and account in self.account_urls
+                and self._browser_work_count(account)
+            ):
+                self._wake_account(account)
 
     def bind_accounts(self):
         """Explicit one-time association of pre-fingerprint queues with their logins."""

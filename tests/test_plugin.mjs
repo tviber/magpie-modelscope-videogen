@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url"
 import test from "node:test"
 
 const { MagpieVideoGenTools, default: defaultPlugin } = await import(process.env.WAN_TEST_PLUGIN || "../index.mjs")
+const { version: packageVersion } = JSON.parse(
+  await readFile(new URL("../package.json", import.meta.url), "utf8"),
+)
 // Capture before MockTimers is enabled: filesystem polling needs real time.
 const realTimeout = globalThis.setTimeout
 
@@ -405,7 +408,7 @@ test("operational tools send local controls and explicit reconciliation and chec
   const seen = []
   let protocol = 3
   const { tools } = await fixture(t, async (req, res) => {
-    if (req.url === '/health') return res.end(JSON.stringify({ protocol_version: protocol, service_version: '0.0.3' }))
+    if (req.url === '/health') return res.end(JSON.stringify({ protocol_version: protocol, service_version: packageVersion }))
     if (req.url === '/v1/diagnostics') return res.end('{"workers":[],"accounts":[],"affected_jobs":[]}')
     if (req.url === '/v1/models') return res.end('{"data":[{"id":"wan2.2-ti2v-5b"}]}')
     if (req.method === 'POST') {

@@ -67,7 +67,7 @@ def make_handler(service, token=None):
             if path == "/health":
                 return self._json(200, {
                     "status": "ok",
-                    "workers": len(service.workers),
+                    "workers": sum(1 for worker in service.workers if worker.is_alive()),
                     "service_version": __version__,
                     "protocol_version": PROTOCOL_VERSION,
                 })
@@ -144,6 +144,57 @@ def make_handler(service, token=None):
                     shutil.copyfileobj(video, self.wfile)
                 return
             self._json(404, _error_payload("Route not found.", "not_found_error"))
+
+        @staticmethod
+        def _account_path(path):
+            parts = [unquote(part) for part in path.strip("/").split("/")]
+            if len(parts) == 3 and parts[:2] == ["v1", "accounts"]:
+                return parts[2]
+            return None
+
+        def do_PATCH(self):
+            path = urlsplit(self.path).path
+            account = self._account_path(path)
+            if account is None:
+                return self._json(404, _error_payload("Route not found.", "not_found_error"))
+            if not self._check_auth():
+                return
+            if self.headers.get("Origin"):
+                return self._json(403, _error_payload("Use the Magpie account action."))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid account request")
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+                    raise ValueError("Invalid account request")
+                return self._json(200, service.set_account_enabled(account, body["enabled"]))
+            except ServiceError as exc:
+                return self._json(exc.status, _error_payload(exc, exc.code))
+            except (ValueError, json.JSONDecodeError):
+                return self._json(400, _error_payload("Invalid account request"))
+            except Exception:
+                return self._json(500, _error_payload("Could not update account policy.", "server_error"))
+
+        def do_DELETE(self):
+            path = urlsplit(self.path).path
+            account = self._account_path(path)
+            if account is None:
+                return self._json(404, _error_payload("Route not found.", "not_found_error"))
+            if not self._check_auth():
+                return
+            if self.headers.get("Origin"):
+                return self._json(403, _error_payload("Use the Magpie account action."))
+            query = parse_qs(urlsplit(self.path).query)
+            delete_profile = (query.get("delete_profile") or ["0"])[0].lower() in ("1", "true", "yes")
+            try:
+                return self._json(200, service.forget_browser_account(
+                    account, delete_profile=delete_profile,
+                ))
+            except ServiceError as exc:
+                return self._json(exc.status, _error_payload(exc, exc.code))
+            except Exception:
+                return self._json(500, _error_payload("Could not remove account.", "server_error"))
 
         def do_POST(self):
             path = urlsplit(self.path).path
