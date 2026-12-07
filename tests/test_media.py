@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from magpie_wan import media
+from magpie_videogen import media
 
 
 def test_ffprobe_measures_actual_video_specifications(tmp_path, monkeypatch):

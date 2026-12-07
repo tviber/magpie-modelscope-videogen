@@ -6,7 +6,9 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 
-const { MagpieVideoGenTools, default: defaultPlugin } = await import(process.env.WAN_TEST_PLUGIN || "../index.mjs")
+const { MagpieVideoGenTools, default: defaultPlugin } = await import(
+  process.env.VIDEOGEN_TEST_PLUGIN || process.env.WAN_TEST_PLUGIN || "../index.mjs"
+)
 const { version: packageVersion } = JSON.parse(
   await readFile(new URL("../package.json", import.meta.url), "utf8"),
 )
@@ -14,7 +16,7 @@ const { version: packageVersion } = JSON.parse(
 const realTimeout = globalThis.setTimeout
 
 async function fixture(t, handler, options = {}) {
-  const outputDir = await mkdtemp(join(tmpdir(), "wan-test-"))
+  const outputDir = await mkdtemp(join(tmpdir(), "videogen-test-"))
   const server = createServer((req, res) => {
     if (req.url === "/v1/accounts" && !options.testAccounts) return res.end('{"accounts":[]}')
     return handler(req, res)
@@ -27,7 +29,7 @@ async function fixture(t, handler, options = {}) {
   })
   const opts = { serverUrl: `http://127.0.0.1:${server.address().port}`, outputDir, ...options }
   const plugin = await MagpieVideoGenTools(options.testInput || {}, opts)
-  assert.equal(Object.keys(plugin.tool).length, 14)
+  assert.equal(Object.keys(plugin.tool).length, 15)
   return { tool: plugin.tool.videogen_get_video_result, outputDir, tools: plugin.tool, plugin, options: opts }
 }
 
@@ -72,11 +74,11 @@ test("only video submissions opt into native Magpie routing history", async t =>
 })
 
 test("submit checks the allowed roots before posting and can copy an outside frame", async t => {
-  const sourceDir = await mkdtemp(join(tmpdir(), "wan-outside-"))
+  const sourceDir = await mkdtemp(join(tmpdir(), "videogen-outside-"))
   const source = join(sourceDir, "frame.png")
   await writeFile(source, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aC1sAAAAASUVORK5CYII=", "base64"))
   t.after(() => rm(sourceDir, { recursive: true, force: true }))
-  const allowed = await mkdtemp(join(tmpdir(), "wan-media-"))
+  const allowed = await mkdtemp(join(tmpdir(), "videogen-media-"))
   t.after(() => rm(allowed, { recursive: true, force: true }))
   let submitted
   const { tools } = await fixture(t, async (req, res) => {
@@ -93,7 +95,7 @@ test("submit checks the allowed roots before posting and can copy an outside fra
   await assert.rejects(tools.videogen_generate_i2v.execute(args, { abort: new AbortController().signal }), /Allowed directories/)
   assert.equal(submitted, undefined)
   await tools.videogen_generate_i2v.execute({ ...args, copy_to_media_root: true }, { abort: new AbortController().signal })
-  assert.ok(submitted.first_frame.includes("wan-media-"))
+  assert.ok(submitted.first_frame.includes("videogen-media-"))
   assert.ok(submitted.first_frame !== source)
   assert.equal(submitted.routing, "balanced")
   await tools.videogen_generate_i2v.execute({ ...args, copy_to_media_root: true,
@@ -106,7 +108,7 @@ test("submit checks the allowed roots before posting and can copy an outside fra
   await tools.videogen_generate_flf2v.execute({ ...args, last_frame: source,
     copy_to_media_root: true, model: "minimax-h3", seconds: 3 }, {})
   assert.equal(submitted.model, "minimax-h3")
-  assert.ok(submitted.last_frame.includes("wan-media-"))
+  assert.ok(submitted.last_frame.includes("videogen-media-"))
   assert.equal(submitted.seconds, 3)
 })
 
@@ -126,9 +128,9 @@ test("one plugin export and independent account labels and magicube wallets", as
   assert.equal(plugin.auth.methods.length, 1)
   assert.match(plugin.auth.icon, /^data:image\/png;base64,/)
   for (let i = 0; i < profiles.length; i++) {
-    process.env.WAN_MAGPIE_CONNECT_ACCOUNT = profiles[i].id
+    process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = profiles[i].id
     const login = await (await plugin.auth.methods[0].authorize()).callback()
-    delete process.env.WAN_MAGPIE_CONNECT_ACCOUNT
+    delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
     assert.equal(login.key, profiles[i].id)
     assert.equal(login.metadata.email, `${profiles[i].label} · ${profiles[i].id}`)
     const usage = await plugin.auth.usage(async () => ({ type: "api", key: login.key }))
@@ -136,11 +138,13 @@ test("one plugin export and independent account labels and magicube wallets", as
     assert.equal(usage.windows[0].unit, "魔粒")
     assert.equal(usage.windows[0].used, undefined)
   }
-  process.env.WAN_MAGPIE_CONNECT_ACCOUNT = "a"
-  t.after(() => { delete process.env.WAN_MAGPIE_CONNECT_ACCOUNT })
+  process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = "a"
+  t.after(() => { delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT })
   profiles[0].stale = true
-  assert.equal((await (await plugin.auth.methods[0].authorize()).callback()).type, "failed")
-  assert.deepEqual((await plugin.auth.usage(async () => ({ key: "a" }))).windows, [])
+  assert.equal((await (await plugin.auth.methods[0].authorize()).callback()).type, "success")
+  const staleUsage = await plugin.auth.usage(async () => ({ key: "a" }))
+  assert.equal(staleUsage.windows[0].balance, 45)
+  assert.match(staleUsage.windows[0].display, /缓存/)
   profiles[1].balance = null
   const unknown = await plugin.auth.usage(async () => ({ key: "b" }))
   assert.deepEqual(unknown.windows, [])
@@ -154,8 +158,8 @@ test("account connection and usage explain rejected browser sessions", async t =
     if (req.url === "/v1/accounts") return res.end(JSON.stringify({ accounts: [profile] }))
     res.end(JSON.stringify(profile))
   }, { testAccounts: true })
-  process.env.WAN_MAGPIE_CONNECT_ACCOUNT = "a"
-  t.after(() => { delete process.env.WAN_MAGPIE_CONNECT_ACCOUNT })
+  process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = "a"
+  t.after(() => { delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT })
   const connect = await (await plugin.auth.methods[0].authorize()).callback()
   assert.equal(connect.type, "failed")
   assert.match(connect.error, /HTTP 401/)
@@ -164,6 +168,19 @@ test("account connection and usage explain rejected browser sessions", async t =
   assert.equal(usage.signIn, "expired")
   assert.match(usage.error, /HTTP 401/)
   assert.deepEqual(usage.windows, [])
+})
+
+test("on-demand account refresh uses the refresh route", async t => {
+  const seen = []
+  const { tools } = await fixture(t, async (req, res) => {
+    let body = ""
+    for await (const chunk of req) body += chunk
+    seen.push({ method: req.method, url: req.url, body })
+    res.end(JSON.stringify({ id: "account-1", status: "connected", balance: 12, stale: false }))
+  })
+  const result = await tools.videogen_refresh_account.execute({ account: "account-1" })
+  assert.equal(result.balance, 12)
+  assert.deepEqual(seen, [{ method: "POST", url: "/v1/accounts/account-1/refresh", body: "{}" }])
 })
 
 test("native Magpie login only saves the matching verified account after callback", async t => {
@@ -197,7 +214,7 @@ test("native Magpie login only saves the matching verified account after callbac
   const result = await flow.callback()
   assert.equal(result.type, "success")
   assert.equal(result.key, "account-3")
-  assert.equal(result.metadata.wan_account, "account-3")
+  assert.equal(result.metadata.videogen_account, "account-3")
   assert.deepEqual(await flow.callback(), result)
   assert.equal(polls, 1)
 })
@@ -245,8 +262,8 @@ test("result packages escaped preview, frame provenance, specifications and mani
 
 test("symlinks do not bypass input roots and validation failures clean staged copies", async t => {
   if (process.platform === "win32") return t.skip("Creating symlinks requires Windows developer mode")
-  const allowed = await mkdtemp(join(tmpdir(), "wan-roots-"))
-  const outside = await mkdtemp(join(tmpdir(), "wan-outside-"))
+  const allowed = await mkdtemp(join(tmpdir(), "videogen-roots-"))
+  const outside = await mkdtemp(join(tmpdir(), "videogen-outside-"))
   t.after(async () => { await rm(allowed, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }) })
   const source = join(outside, "frame.png")
   await writeFile(source, "invalid image")
@@ -256,7 +273,7 @@ test("symlinks do not bypass input roots and validation failures clean staged co
     if (req.url === "/v1/media/roots") return res.end(JSON.stringify({ roots: [allowed] }))
     res.writeHead(400).end('{"error":{"message":"frame file is not a readable image"}}')
   })
-  await assert.rejects(tools.videogen_prepare_frames.execute({ first_frame: linked }), /outside WAN_MEDIA_ROOTS/)
+  await assert.rejects(tools.videogen_prepare_frames.execute({ first_frame: linked }), /outside VIDEOGEN_MEDIA_ROOTS/)
   await assert.rejects(tools.videogen_prepare_frames.execute({ first_frame: linked, copy_to_media_root: true }), /readable image/)
   assert.deepEqual(await readdir(allowed), ["linked.png"])
 })
@@ -354,11 +371,11 @@ test("native login uses callback cancellation, not the short-lived authorize sig
 })
 
 test("CLI account synchronization cannot launch a new browser through native login", async t => {
-  const previous = process.env.WAN_MAGPIE_CONNECT_ACCOUNT
-  process.env.WAN_MAGPIE_CONNECT_ACCOUNT = 'existing'
+  const previous = process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
+  process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = 'existing'
   t.after(() => {
-    if (previous === undefined) delete process.env.WAN_MAGPIE_CONNECT_ACCOUNT
-    else process.env.WAN_MAGPIE_CONNECT_ACCOUNT = previous
+    if (previous === undefined) delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
+    else process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = previous
   })
   let launches = 0
   const { plugin } = await fixture(t, (req, res) => {
@@ -368,6 +385,28 @@ test("CLI account synchronization cannot launch a new browser through native log
   const flow = await plugin.auth.methods[0].authorize()
   assert.equal((await flow.callback()).key, 'existing')
   assert.equal(launches, 0)
+})
+
+test("legacy connector env is supported behind the primary VideoGen variable", async t => {
+  const previousPrimary = process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
+  const previousLegacy = process.env.WAN_MAGPIE_CONNECT_ACCOUNT
+  delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
+  process.env.WAN_MAGPIE_CONNECT_ACCOUNT = 'legacy-account'
+  t.after(() => {
+    if (previousPrimary === undefined) delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT
+    else process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = previousPrimary
+    if (previousLegacy === undefined) delete process.env.WAN_MAGPIE_CONNECT_ACCOUNT
+    else process.env.WAN_MAGPIE_CONNECT_ACCOUNT = previousLegacy
+  })
+  const { plugin } = await fixture(t, (req, res) => {
+    const account = decodeURIComponent(req.url.split('/').at(-1))
+    res.end(JSON.stringify({ id: account, label: account, status: 'connected', stale: false }))
+  }, { testAccounts: true })
+  let flow = await plugin.auth.methods[0].authorize()
+  assert.equal((await flow.callback()).key, 'legacy-account')
+  process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = 'primary-account'
+  flow = await plugin.auth.methods[0].authorize()
+  assert.equal((await flow.callback()).key, 'primary-account')
 })
 
 test("repeat login saves verified original account while retaining task correlation", async t => {

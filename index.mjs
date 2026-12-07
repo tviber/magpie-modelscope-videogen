@@ -3,7 +3,7 @@
 // 为什么需要配套的本地 Python 服务：
 //   1. 魔搭 AIGC 视频生成没有开放推理 API，必须通过已登录的浏览器会话提交与轮询；
 //   2. 单个视频生成耗时通常在数分钟，远超 Magpie 工具调用 55 秒上限，因此任务队列与
-//      状态持久化由本地 Python 服务（magpie-wan-service）接管，插件只负责提交与取回结果。
+//      状态持久化由本地 Python 服务（magpie-videogen-service）接管，插件只负责提交与取回结果。
 //
 // 为什么内部 provider ID 保留 "modelscope-wan"：
 //   Magpie 按 provider ID 保存已登录账号、路由开关和钱包历史，保留旧 ID 可确保升级不丢账号。
@@ -21,7 +21,8 @@ const { version: PLUGIN_VERSION } = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8"),
 )
 const PROVIDER = "modelscope-wan"
-const CONNECT_ACCOUNT_ENV = "WAN_MAGPIE_CONNECT_ACCOUNT"
+const CONNECT_ACCOUNT_ENV = "VIDEOGEN_MAGPIE_CONNECT_ACCOUNT"
+const LEGACY_CONNECT_ACCOUNT_ENV = "WAN_MAGPIE_CONNECT_ACCOUNT"
 
 export const MagpieVideoGenTools = async (input = {}, options = {}) => {
   const configuredOptions = options
@@ -37,17 +38,17 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
 
   const connectAccount = async (account, signal) => {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(account)) {
-      return { type: "failed", error: "请填写 WAN_MODELSCOPE_ACCOUNTS 中的账号 ID" }
+      return { type: "failed", error: "请填写 VIDEOGEN_MODELSCOPE_ACCOUNTS 中的账号 ID" }
     }
     try {
       const profile = await request(options, `/v1/accounts/${encodeURIComponent(account)}`, { signal })
-      if (profile.status !== "connected" || profile.stale) {
+      if (profile.status !== "connected") {
         return {
           type: "failed",
-          error: profile.session_error || (profile.stale ? "账号状态尚未刷新，请检查 WAN 服务和浏览器登录" : "ModelScope 账号暂不可用"),
+          error: profile.session_error || "ModelScope 账号暂不可用",
         }
       }
-      return { type: "success", key: account, metadata: { email: `${profile.label} · ${account}`, wan_account: account } }
+      return { type: "success", key: account, metadata: { email: `${profile.label} · ${account}`, videogen_account: account } }
     } catch (error) {
       return { type: "failed", error: error.message }
     }
@@ -74,7 +75,7 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
           type: "oauth",
           label: "登录新账号",
           async authorize(_inputs, { signal } = {}) {
-            const childAccount = process.env[CONNECT_ACCOUNT_ENV]
+            const childAccount = process.env[CONNECT_ACCOUNT_ENV] || process.env[LEGACY_CONNECT_ACCOUNT_ENV]
             if (childAccount) {
               return {
                 url: "", opened: true, method: "auto", instructions: "正在同步已验证账号。",
@@ -82,7 +83,7 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
               }
             }
             const task = await request(options, "/v1/logins", { method: "POST", body: "{}", signal })
-            if (!/^[a-f0-9]{48}$/.test(task?.id || "")) throw new Error("WAN 服务没有返回有效的登录任务")
+            if (!/^[a-f0-9]{48}$/.test(task?.id || "")) throw new Error("VideoGen 服务没有返回有效的登录任务")
             const cancelTask = () => request(options, `/v1/logins/${task.id}/cancel`, {
               method: "POST", body: "{}", signal: AbortSignal.timeout(5000),
             }).catch(() => {})
@@ -133,11 +134,11 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
         if (!account) return { error: "请先连接本机 ModelScope 账号", windows: [] }
         const profile = await request(options, `/v1/accounts/${encodeURIComponent(account)}`, { signal })
         const user = `${profile.label || account} · ${account}`
-        if (profile.status !== "connected" || profile.stale) {
+        if (profile.status !== "connected") {
           return {
             user,
             signIn: profile.session_error && /HTTP 401|rejected/i.test(profile.session_error) ? "expired" : undefined,
-            error: profile.session_error || (profile.stale ? "账号状态尚未刷新，请检查 WAN 服务和浏览器登录" : "ModelScope 账号暂不可用"),
+            error: profile.session_error || "ModelScope 账号暂不可用",
             windows: [],
           }
         }
@@ -147,7 +148,10 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
         return {
           user,
           plan: "ModelScope VideoGen",
-          windows: [{ name: "可用魔粒", balance: profile.balance, unit: "魔粒", display: `${profile.balance} 魔粒` }],
+          windows: [{
+            name: "可用魔粒", balance: profile.balance, unit: "魔粒",
+            display: `${profile.balance} 魔粒${profile.stale ? "（缓存）" : ""}`,
+          }],
         }
       },
     },

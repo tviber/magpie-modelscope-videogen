@@ -1,4 +1,4 @@
-"""ModelScope's browser-session adapter for WAN and MiniMax video generation.
+"""ModelScope's browser-session adapter for VideoGen and MiniMax video generation.
 
 This module only speaks to ModelScope. It does not own project shot names,
 artifact manifests, acceptance state, output layout, or prompt preferences.

@@ -12,8 +12,8 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from magpie_wan import provider
-from magpie_wan.service import ServiceError, WanService, _infer_dimensions, default_data_dir, parse_accounts, parse_media_roots
+from magpie_videogen import provider
+from magpie_videogen.service import ServiceError, VideoGenService, _infer_dimensions, default_data_dir, parse_accounts, parse_media_roots
 
 
 def make_frame(path, size=(320, 180), color=(24, 80, 160)):
@@ -22,15 +22,15 @@ def make_frame(path, size=(320, 180), color=(24, 80, 160)):
 
 
 def make_service(tmp_path, accounts=None):
-    return WanService(
-        data_dir=tmp_path / "wan-service",
+    return VideoGenService(
+        data_dir=tmp_path / "videogen-service",
         accounts=accounts or ["http://127.0.0.1:9223"],
         media_roots=[tmp_path],
     )
 
 
 def prepare_legacy_registry(tmp_path, count=8, configured=2):
-    data_dir = tmp_path / "wan-service"
+    data_dir = tmp_path / "videogen-service"
     profiles = data_dir / "browser-profiles"
     profiles.mkdir(parents=True)
     accounts = {}
@@ -99,16 +99,31 @@ def test_account_list_parser_accepts_one_or_many_endpoints():
 
 
 def test_media_roots_must_be_explicit_and_exist(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIDEOGEN_MEDIA_ROOTS", raising=False)
     monkeypatch.delenv("WAN_MEDIA_ROOTS", raising=False)
-    with pytest.raises(ServiceError, match="Set WAN_MEDIA_ROOTS"):
+    with pytest.raises(ServiceError, match="Set VIDEOGEN_MEDIA_ROOTS"):
         parse_media_roots()
     with pytest.raises(ServiceError, match="existing directories"):
         parse_media_roots(str(tmp_path / "missing"))
     assert parse_media_roots(str(tmp_path)) == [tmp_path.resolve()]
 
 
+def test_legacy_media_roots_environment_is_a_fallback(tmp_path, monkeypatch):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    monkeypatch.delenv("VIDEOGEN_MEDIA_ROOTS", raising=False)
+    monkeypatch.setenv("WAN_MEDIA_ROOTS", str(legacy))
+    assert parse_media_roots() == [legacy.resolve()]
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    monkeypatch.setenv("VIDEOGEN_MEDIA_ROOTS", str(primary))
+    assert parse_media_roots() == [primary.resolve()]
+
+
 def test_default_data_dir_uses_dedicated_home_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("VIDEOGEN_SERVICE_DATA_DIR", raising=False)
     monkeypatch.delenv("WAN_SERVICE_DATA_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     assert default_data_dir() == tmp_path / ".magpie-modelscope-videogen"
@@ -116,7 +131,7 @@ def test_default_data_dir_uses_dedicated_home_directory(tmp_path, monkeypatch):
 
 def test_explicit_data_dir_override_is_preserved(tmp_path, monkeypatch):
     target = tmp_path / "existing-data"
-    monkeypatch.setenv("WAN_SERVICE_DATA_DIR", str(target))
+    monkeypatch.setenv("VIDEOGEN_SERVICE_DATA_DIR", str(target))
     assert default_data_dir() == target
 
 
@@ -277,22 +292,22 @@ def test_reordered_legacy_urls_cannot_silently_change_logins(tmp_path):
 
 
 def test_named_account_environment(monkeypatch):
-    monkeypatch.setenv("WAN_MODELSCOPE_ACCOUNTS", '{"main":"http://localhost:9223"}')
+    monkeypatch.setenv("VIDEOGEN_MODELSCOPE_ACCOUNTS", '{"main":"http://localhost:9223"}')
     assert parse_accounts() == {"main": "http://localhost:9223"}
-    monkeypatch.setenv("WAN_MODELSCOPE_ACCOUNTS", '{"../invalid":"http://localhost:9223"}')
+    monkeypatch.setenv("VIDEOGEN_MODELSCOPE_ACCOUNTS", '{"../invalid":"http://localhost:9223"}')
     with pytest.raises(ServiceError):
         parse_accounts()
 
 
 def test_launch_browser_account_persists_new_cdp_profile_and_starts_worker(tmp_path, monkeypatch):
-    import magpie_wan.service as wan_service
+    import magpie_videogen.service as service_module
 
     browser = tmp_path / "chrome"
     browser.write_bytes(b"fixture")
     launches = []
-    monkeypatch.setattr(wan_service, "_browser_executable", lambda: browser)
-    monkeypatch.setattr(wan_service, "_free_cdp_port", lambda **kwargs: 19456)
-    monkeypatch.setattr(wan_service.subprocess, "Popen", lambda command, **kwargs: launches.append((command, kwargs)))
+    monkeypatch.setattr(service_module, "_browser_executable", lambda: browser)
+    monkeypatch.setattr(service_module, "_free_cdp_port", lambda **kwargs: 19456)
+    monkeypatch.setattr(service_module.subprocess, "Popen", lambda command, **kwargs: launches.append((command, kwargs)))
     service = make_service(tmp_path / "first", {"account-1": "http://127.0.0.1:9223"})
     workers = []
     monkeypatch.setattr(service, "_start_account_worker", workers.append)
@@ -319,10 +334,10 @@ def test_launch_browser_account_persists_new_cdp_profile_and_starts_worker(tmp_p
 
 
 def test_launch_browser_account_requires_an_installed_browser(tmp_path, monkeypatch):
-    import magpie_wan.service as wan_service
+    import magpie_videogen.service as service_module
 
     service = make_service(tmp_path)
-    monkeypatch.setattr(wan_service, "_browser_executable", lambda: None)
+    monkeypatch.setattr(service_module, "_browser_executable", lambda: None)
     with pytest.raises(ServiceError, match="Chrome 或 Chromium"):
         service.launch_browser_account()
     service.stop()
@@ -355,7 +370,7 @@ def test_windows_paths_migrate_and_remain_confined(tmp_path):
 def test_download_failure_refreshes_original_task_and_unblocks_queue(tmp_path, monkeypatch, status_code, failures):
     from unittest.mock import Mock
     import requests
-    from magpie_wan import media
+    from magpie_videogen import media
 
     service = make_service(tmp_path)
     frame = make_frame(tmp_path / "first.png")
@@ -390,7 +405,7 @@ def test_content_route_requires_bearer_and_serves_migrated_video(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     import requests
-    from magpie_wan.service import make_handler
+    from magpie_videogen.service import make_handler
 
     service = make_service(tmp_path)
     frame = make_frame(tmp_path / "first.png")
@@ -456,6 +471,114 @@ def test_accounts_publish_verified_labels_and_available_magicubes(tmp_path):
     service.stop()
 
 
+def test_stale_account_snapshot_keeps_last_known_balance(tmp_path):
+    import time
+
+    service = make_service(tmp_path)
+    service.account_profiles["account-1"].update({
+        "label": "Cached user",
+        "status": "connected",
+        "checked_at": time.time() - 121,
+        "balance": 27,
+    })
+
+    snapshot = service.account_snapshot("account-1")
+
+    assert snapshot["stale"] is True
+    assert snapshot["balance"] == 27
+    assert snapshot["balance_cached"] is True
+    service.stop()
+
+
+def test_refresh_account_returns_the_workers_fresh_state(tmp_path, monkeypatch):
+    import time
+
+    service = make_service(tmp_path)
+    service._running = True
+    service.account_profiles["account-1"].update({
+        "status": "connected",
+        "checked_at": time.time() - 121,
+        "balance": 27,
+    })
+
+    def refresh(account):
+        service.account_profiles[account].update({
+            "status": "connected",
+            "checked_at": time.time(),
+            "balance": 31,
+        })
+
+    monkeypatch.setattr(service, "_wake_account", refresh)
+    snapshot = service.refresh_account("account-1")
+
+    assert snapshot["balance"] == 31
+    assert snapshot["stale"] is False
+    assert "refresh_pending" not in snapshot
+    service.stop()
+
+
+def test_refresh_account_forces_an_already_running_worker_to_refresh(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import magpie_videogen.service as module
+
+    service = VideoGenService(
+        data_dir=tmp_path / "videogen-service",
+        accounts={"account-1": "http://127.0.0.1:9223"},
+        media_roots=[tmp_path],
+        idle_seconds=5,
+        poll_seconds=2,
+    )
+    client = Mock()
+    client.identity.return_value = "Id:123"
+    client.profile.return_value = "Refresh user"
+    client.balance.side_effect = [{"available_balance": 10}, {"available_balance": 20}]
+    monkeypatch.setattr(module.ms_provider, "connect", lambda *_args: client)
+    monkeypatch.setattr(service, "_ensure_managed_browser", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, "_playwright_session", lambda _account: nullcontext(Mock()))
+    monkeypatch.setattr(service, "_stop_browser", lambda _account: None)
+    service._running = True
+    service._start_account_worker("account-1")
+    deadline = time.monotonic() + 3
+    while service.account_snapshot("account-1")["checked_at"] is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert service.account_snapshot("account-1")["balance"] == 10
+
+    service.account_profiles["account-1"]["checked_at"] = time.time() - 121
+    snapshot = service.refresh_account("account-1")
+
+    assert snapshot["balance"] == 20
+    assert snapshot["stale"] is False
+    service.stop()
+
+
+def test_account_refresh_endpoint_requires_auth_and_rejects_browser_origin(tmp_path):
+    import threading
+    from http.server import ThreadingHTTPServer
+    import requests
+    from magpie_videogen.service import make_handler
+
+    service = make_service(tmp_path)
+    service.refresh_account = lambda account: {
+        "id": account, "status": "connected", "balance": 12, "stale": False,
+    }
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service, "test-token"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/v1/accounts/account-1/refresh"
+        headers = {"Authorization": "Bearer test-token"}
+        assert requests.post(url, headers=headers, timeout=3).status_code == 200
+        assert requests.post(url, timeout=3).status_code == 401
+        assert requests.post(
+            url, headers={**headers, "Origin": "https://example.invalid"}, timeout=3,
+        ).status_code == 403
+    finally:
+        server.shutdown()
+        thread.join(timeout=3)
+        server.server_close()
+        service.stop()
+
+
 def test_project_idempotency_account_selection_and_honest_progress(tmp_path):
     import time
     frame = make_frame(tmp_path / "first.png")
@@ -484,7 +607,7 @@ def test_authenticated_config_preflight_pagination_and_frame_preview(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     import requests
-    from magpie_wan.service import make_handler
+    from magpie_videogen.service import make_handler
 
     frame = make_frame(tmp_path / "first.png")
     service = make_service(tmp_path)
@@ -518,7 +641,7 @@ def test_authenticated_config_preflight_pagination_and_frame_preview(tmp_path):
 
 
 def test_old_completed_job_specs_are_backfilled_without_changing_completion_time(tmp_path, monkeypatch):
-    from magpie_wan import media
+    from magpie_videogen import media
     service = make_service(tmp_path)
     frame = make_frame(tmp_path / "first.png")
     job, _ = service.submit({"prompt": "Motion", "first_frame": str(frame)})
@@ -535,7 +658,7 @@ def test_old_completed_job_specs_are_backfilled_without_changing_completion_time
 def test_pending_login_is_not_scheduled_or_persisted_and_cancel_closes_browser(tmp_path, monkeypatch):
     import json
     from unittest.mock import Mock
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     service = make_service(tmp_path)
     browser = tmp_path / 'chrome'
     browser.touch()
@@ -565,7 +688,7 @@ def test_pending_login_is_not_scheduled_or_persisted_and_cancel_closes_browser(t
 
 
 def test_managed_account_avoids_configured_and_existing_browser_ports(tmp_path, monkeypatch):
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     browser = tmp_path / 'chrome'
     browser.touch()
     monkeypatch.setattr(module, '_browser_executable', lambda: browser)
@@ -591,7 +714,7 @@ def test_managed_account_avoids_configured_and_existing_browser_ports(tmp_path, 
 
 def test_saved_managed_account_is_reassigned_when_port_became_configured(tmp_path, monkeypatch):
     import json
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     service = make_service(tmp_path, {'account-1': 'http://127.0.0.1:9223'})
     service.store.data_dir.joinpath('browser-profiles', 'account-3').mkdir(parents=True)
     service.store.data_dir.joinpath('browser-accounts.json').write_text(
@@ -607,10 +730,10 @@ def test_saved_managed_account_is_reassigned_when_port_became_configured(tmp_pat
 
 def test_configured_managed_account_launches_only_when_used(tmp_path, monkeypatch):
     from unittest.mock import Mock
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     browser = tmp_path / 'chrome'
     browser.touch()
-    profile = tmp_path / 'wan-service' / 'browser-profiles' / 'account-1'
+    profile = tmp_path / 'videogen-service' / 'browser-profiles' / 'account-1'
     profile.mkdir(parents=True)
     process = Mock()
     process.poll.return_value = None
@@ -642,7 +765,7 @@ def test_configured_managed_account_launches_only_when_used(tmp_path, monkeypatc
 
 def test_managed_restart_reuses_profile_and_stops_owned_browser(tmp_path, monkeypatch):
     from unittest.mock import Mock
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     browser = tmp_path / 'chrome'
     browser.touch()
     monkeypatch.setattr(module, '_browser_executable', lambda: browser)
@@ -672,13 +795,13 @@ def test_managed_restart_reuses_profile_and_stops_owned_browser(tmp_path, monkey
 
 
 def test_eight_registry_accounts_with_zero_jobs_launch_no_browser(tmp_path, monkeypatch):
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
 
     data_dir, configured = prepare_legacy_registry(tmp_path)
     launch = Mock()
     monkeypatch.setattr(module, "_browser_executable", lambda: tmp_path / "chrome")
     monkeypatch.setattr(module.subprocess, "Popen", launch)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
 
     assert len(service.accounts) == 8
     service.start()
@@ -698,7 +821,7 @@ def test_eight_registry_accounts_with_zero_jobs_launch_no_browser(tmp_path, monk
 
 def test_only_accounts_with_active_jobs_are_restored(tmp_path, monkeypatch):
     data_dir, configured = prepare_legacy_registry(tmp_path)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
     frame = make_frame(tmp_path / "first.png")
     service.submit({
         "prompt": "legacy profile recovery",
@@ -715,14 +838,37 @@ def test_only_accounts_with_active_jobs_are_restored(tmp_path, monkeypatch):
     service.stop()
 
 
+def test_supervisor_does_not_wake_a_running_worker(tmp_path):
+    service = make_service(tmp_path)
+    frame = make_frame(tmp_path / "first.png")
+    service.submit({"prompt": "keep the running worker asleep", "first_frame": str(frame)})
+    worker = Mock()
+    worker.is_alive.return_value = True
+    service._worker_threads["account-1"] = worker
+    service._account_wakeups["account-1"].clear()
+    service._running = True
+
+    for _ in range(3):
+        service._supervise_accounts()
+        assert not service._account_wakeups["account-1"].is_set()
+
+    assert service._worker_threads["account-1"] is worker
+    assert service.workers == []
+
+    # New work still interrupts an existing worker explicitly.
+    service._wake_account("account-1")
+    assert service._account_wakeups["account-1"].is_set()
+    service.stop()
+
+
 def test_idle_worker_releases_its_browser_after_ttl(tmp_path, monkeypatch):
     from unittest.mock import Mock
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
 
-    profile = tmp_path / "wan-service" / "browser-profiles" / "account-1"
+    profile = tmp_path / "videogen-service" / "browser-profiles" / "account-1"
     profile.mkdir(parents=True)
-    service = WanService(
-        data_dir=tmp_path / "wan-service",
+    service = VideoGenService(
+        data_dir=tmp_path / "videogen-service",
         accounts={"account-1": "http://127.0.0.1:9223"},
         media_roots=[tmp_path],
         idle_seconds=0.1,
@@ -803,7 +949,7 @@ def test_stop_browser_kills_the_entire_owned_process_group(tmp_path):
 def test_start_reaps_profile_browser_left_by_a_crash(tmp_path):
     if os.name == "nt":
         pytest.skip("POSIX orphan reaping is covered on macOS/Linux")
-    data_dir = tmp_path / "wan-service"
+    data_dir = tmp_path / "videogen-service"
     profile = data_dir / "browser-profiles" / "account-1"
     profile.mkdir(parents=True)
     process = subprocess.Popen(
@@ -825,7 +971,7 @@ def test_start_reaps_profile_browser_left_by_a_crash(tmp_path):
         },
         "drivers": {},
     }), encoding="utf-8")
-    service = WanService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
     try:
         service.start()
         process.wait(timeout=3)
@@ -842,7 +988,7 @@ def test_start_reaps_profile_browser_left_by_a_crash(tmp_path):
 def test_start_reaps_recorded_playwright_driver_left_by_a_crash(tmp_path):
     if os.name == "nt":
         pytest.skip("POSIX driver reaping is covered on macOS/Linux")
-    data_dir = tmp_path / "wan-service"
+    data_dir = tmp_path / "videogen-service"
     data_dir.mkdir(parents=True)
     process = subprocess.Popen(
         [
@@ -856,7 +1002,7 @@ def test_start_reaps_recorded_playwright_driver_left_by_a_crash(tmp_path):
         "browsers": {},
         "drivers": {"account-1": [process.pid]},
     }), encoding="utf-8")
-    service = WanService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts={}, media_roots=[tmp_path])
     try:
         service.start()
         process.wait(timeout=3)
@@ -872,7 +1018,7 @@ def test_start_reaps_recorded_playwright_driver_left_by_a_crash(tmp_path):
 
 def test_watchdog_recycles_a_high_cpu_browser_and_honors_the_cap(tmp_path, monkeypatch):
     from unittest.mock import Mock
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
 
     monkeypatch.setattr(module, "_browser_executable", lambda: tmp_path / "chrome")
     service = make_service(tmp_path)
@@ -979,7 +1125,7 @@ def test_disabling_an_account_does_not_interrupt_its_active_job(tmp_path):
 
 def test_registry_enablement_is_persisted_and_legacy_entries_stay_retired(tmp_path):
     data_dir, configured = prepare_legacy_registry(tmp_path)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
     assert "account-3" not in service._enabled_accounts
 
     service.set_account_enabled("account-3", True)
@@ -988,7 +1134,7 @@ def test_registry_enablement_is_persisted_and_legacy_entries_stay_retired(tmp_pa
     assert payload["accounts"]["account-3"]["enabled"] is True
     assert payload["accounts"]["account-4"]["enabled"] is False
 
-    restored = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    restored = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
     assert "account-3" in restored._enabled_accounts
     restored.set_account_enabled("account-3", False)
     assert restored.account_snapshot("account-3")["status"] == "disabled"
@@ -998,12 +1144,12 @@ def test_registry_enablement_is_persisted_and_legacy_entries_stay_retired(tmp_pa
 
 def test_explicit_registry_disable_overrides_configured_default(tmp_path):
     data_dir, configured = prepare_legacy_registry(tmp_path)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
     assert "account-1" in service._enabled_accounts
 
     service.set_account_enabled("account-1", False)
     service.stop()
-    restored = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    restored = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
 
     assert "account-1" not in restored._enabled_accounts
     assert restored.account_snapshot("account-1")["status"] == "disabled"
@@ -1012,7 +1158,7 @@ def test_explicit_registry_disable_overrides_configured_default(tmp_path):
 
 def test_configured_accounts_cannot_be_evicted_from_the_registry(tmp_path):
     data_dir, configured = prepare_legacy_registry(tmp_path)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
 
     with pytest.raises(ServiceError, match="启动配置"):
         service.forget_browser_account("account-1")
@@ -1025,10 +1171,10 @@ def test_account_policy_http_can_disable_and_forget_a_historical_profile(tmp_pat
     import threading
     from http.server import ThreadingHTTPServer
     import requests
-    from magpie_wan.service import make_handler
+    from magpie_videogen.service import make_handler
 
     data_dir, configured = prepare_legacy_registry(tmp_path)
-    service = WanService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=data_dir, accounts=configured, media_roots=[tmp_path])
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service, "token"))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1123,12 +1269,14 @@ def test_concurrent_balance_ties_use_queue_and_idempotency(tmp_path):
 
 
 def test_clean_device_starts_without_phantom_accounts_and_restores_login(tmp_path, monkeypatch):
-    import magpie_wan.service as module
+    import magpie_videogen.service as module
     from unittest.mock import Mock
+    monkeypatch.delenv('VIDEOGEN_MODELSCOPE_ACCOUNTS', raising=False)
+    monkeypatch.delenv('VIDEOGEN_MODELSCOPE_CDP_URLS', raising=False)
     monkeypatch.delenv('WAN_MODELSCOPE_ACCOUNTS', raising=False)
     monkeypatch.delenv('WAN_MODELSCOPE_CDP_URLS', raising=False)
     assert parse_accounts() == {}
-    service = WanService(data_dir=tmp_path / 'data', accounts={}, media_roots=[tmp_path])
+    service = VideoGenService(data_dir=tmp_path / 'data', accounts={}, media_roots=[tmp_path])
     service.start()
     assert service.accounts == []
     browser = tmp_path / 'chrome'
@@ -1145,7 +1293,7 @@ def test_clean_device_starts_without_phantom_accounts_and_restores_login(tmp_pat
     service.store.verify_identity(account, 'Name:original')
     service.activate_browser_account(account)
     service.stop()
-    restored = WanService(data_dir=tmp_path / 'data', accounts={}, media_roots=[tmp_path])
+    restored = VideoGenService(data_dir=tmp_path / 'data', accounts={}, media_roots=[tmp_path])
     monkeypatch.setattr(restored, '_start_account_worker', lambda _: None)
     restored.start()
     assert restored.accounts == ['account-1']
@@ -1299,7 +1447,7 @@ def test_models_diagnostics_and_control_http_authentication(tmp_path):
     import threading
     import requests
     from http.server import ThreadingHTTPServer
-    from magpie_wan.service import make_handler, PROTOCOL_VERSION
+    from magpie_videogen.service import make_handler, PROTOCOL_VERSION
     service = make_service(tmp_path)
     frame = make_frame(tmp_path / 'frame.png')
     job = service.submit({'prompt': 'one', 'first_frame': str(frame)})[0]
@@ -1424,7 +1572,7 @@ def test_non_h3_acceleration_rejected_before_job_creation(tmp_path, model, quote
 
 
 def test_old_idempotency_keys_return_original_jobs_after_upgrade(tmp_path):
-    from magpie_wan.service import _fingerprint
+    from magpie_videogen.service import _fingerprint
     service = make_service(tmp_path)
     frame = make_frame(tmp_path / 'first.png')
     body = {'prompt': 'move', 'first_frame': str(frame), 'idempotency_key': 'legacy'}

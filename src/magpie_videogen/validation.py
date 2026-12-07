@@ -69,6 +69,17 @@ class ServiceError(ValueError):
         self.details = details
 
 
+def env_value(name, default=None):
+    """Read a VIDEOGEN_* setting with a fallback to its legacy WAN_* name."""
+    if name in os.environ:
+        return os.environ[name]
+    if name.startswith("VIDEOGEN_"):
+        legacy = "WAN_" + name[len("VIDEOGEN_"):]
+        if legacy in os.environ:
+            return os.environ[legacy]
+    return default
+
+
 def safe_provider_failure(stage, exc=None, payload=None):
     """Keep only documented error fields, never entire responses or exception text."""
     payload = payload if isinstance(payload, dict) else {}
@@ -118,27 +129,29 @@ def safe_provider_failure(stage, exc=None, payload=None):
 
 
 def default_data_dir():
-    if os.environ.get("WAN_SERVICE_DATA_DIR"):
-        return Path(os.environ["WAN_SERVICE_DATA_DIR"]).expanduser()
+    data_dir = env_value("VIDEOGEN_SERVICE_DATA_DIR")
+    if data_dir:
+        return Path(data_dir).expanduser()
     return Path.home() / ".magpie-modelscope-videogen"
 
 
 def parse_accounts(raw=None):
-    named = os.environ.get("WAN_MODELSCOPE_ACCOUNTS") if raw is None else None
+    named = env_value("VIDEOGEN_MODELSCOPE_ACCOUNTS") if raw is None else None
     if named:
         try:
             accounts = json.loads(named)
         except json.JSONDecodeError as exc:
-            raise ServiceError("WAN_MODELSCOPE_ACCOUNTS must be a JSON object of stable IDs to CDP URLs") from exc
+            raise ServiceError("VIDEOGEN_MODELSCOPE_ACCOUNTS must be a JSON object of stable IDs to CDP URLs") from exc
         return {} if accounts == {} else validate_accounts(accounts)
-    if raw is None and "WAN_MODELSCOPE_CDP_URLS" not in os.environ:
+    cdp_urls = env_value("VIDEOGEN_MODELSCOPE_CDP_URLS")
+    if raw is None and cdp_urls is None:
         return {}
-    raw = raw if raw is not None else os.environ["WAN_MODELSCOPE_CDP_URLS"]
+    raw = raw if raw is not None else cdp_urls
     urls = [item.strip() for item in raw.split(",") if item.strip()]
     if not urls:
-        raise ServiceError("WAN_MODELSCOPE_CDP_URLS must contain at least one CDP URL")
+        raise ServiceError("VIDEOGEN_MODELSCOPE_CDP_URLS must contain at least one CDP URL")
     if len(set(urls)) != len(urls):
-        raise ServiceError("WAN_MODELSCOPE_CDP_URLS contains duplicate URLs")
+        raise ServiceError("VIDEOGEN_MODELSCOPE_CDP_URLS contains duplicate URLs")
     return urls
 
 
@@ -156,12 +169,12 @@ def validate_accounts(accounts):
 
 
 def parse_media_roots(raw=None):
-    raw = raw if raw is not None else os.environ.get("WAN_MEDIA_ROOTS")
+    raw = raw if raw is not None else env_value("VIDEOGEN_MEDIA_ROOTS")
     if not raw:
-        raise ServiceError("Set WAN_MEDIA_ROOTS to one or more directories containing input frames")
+        raise ServiceError("Set VIDEOGEN_MEDIA_ROOTS to one or more directories containing input frames")
     roots = [Path(part.strip()).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
     if not roots or any(not path.is_dir() for path in roots):
-        raise ServiceError("WAN_MEDIA_ROOTS must contain existing directories")
+        raise ServiceError("VIDEOGEN_MEDIA_ROOTS must contain existing directories")
     return roots
 
 
@@ -224,7 +237,7 @@ def _validate_frame(value, roots):
     if not any(resolved == root or root in resolved.parents for root in roots):
         allowed = [str(root) for root in roots]
         raise ServiceError(
-            f"frame file is outside WAN_MEDIA_ROOTS. Allowed directories: {', '.join(allowed)}. "
+            f"frame file is outside VIDEOGEN_MEDIA_ROOTS. Allowed directories: {', '.join(allowed)}. "
             "Move the image there, or use copy_to_media_root=true in the Magpie submit tool.",
             code="frame_outside_media_roots",
             details={"allowed_roots": allowed},

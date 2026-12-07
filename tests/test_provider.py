@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from magpie_wan import provider
+from magpie_videogen import provider
 
 
 @pytest.mark.parametrize("url", [

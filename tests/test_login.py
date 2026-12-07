@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from magpie_wan.login import LoginTask
+from magpie_videogen.login import LoginTask
 
 
 def test_native_login_task_status_isolated_and_terminal():
@@ -39,7 +39,7 @@ def test_expired_login_cleans_pending_account_without_connecting(monkeypatch):
 
 
 def test_handoff_preserves_session_cookies_and_checks_identity_twice(monkeypatch):
-    from magpie_wan.service import ServiceError
+    from magpie_videogen.service import ServiceError
     service = Mock()
     service.store.account_for_identity.return_value = None
     service.stop_event = threading.Event()
@@ -68,7 +68,7 @@ def test_handoff_preserves_session_cookies_and_checks_identity_twice(monkeypatch
 
 
 def test_headless_identity_mismatch_never_activates_account(monkeypatch):
-    from magpie_wan.service import ServiceError
+    from magpie_videogen.service import ServiceError
     service = Mock()
     service.store.account_for_identity.return_value = None
     service.stop_event = threading.Event()
@@ -90,7 +90,7 @@ def test_headless_identity_mismatch_never_activates_account(monkeypatch):
 
 
 def test_repeat_login_refreshes_original_account_without_moving_jobs(monkeypatch):
-    from magpie_wan import provider
+    from magpie_videogen import provider
     service = Mock()
     service.stop_event = threading.Event()
     service.account_urls = {'old': 'http://127.0.0.1:9223', 'new': 'http://127.0.0.1:9224'}
@@ -123,7 +123,7 @@ def test_repeat_login_refreshes_original_account_without_moving_jobs(monkeypatch
 
 
 def test_repeat_login_identity_failure_does_not_touch_existing_cookies(monkeypatch):
-    from magpie_wan.service import ServiceError
+    from magpie_videogen.service import ServiceError
     service = Mock()
     service.stop_event = threading.Event()
     service.account_urls = {'old': 'http://127.0.0.1:9223'}

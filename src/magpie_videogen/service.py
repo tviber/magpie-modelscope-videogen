@@ -1,4 +1,4 @@
-"""ModelScope VideoGen 核心调度服务（WanService）。
+"""ModelScope VideoGen 核心调度服务（VideoGenService）。
 
 职责边界：
 - 本模块只负责多账号任务调度、余额路由、托管浏览器进程编排与 worker 生命周期；
@@ -58,6 +58,7 @@ from .validation import (
     _parse_size,
     _validate_frame,
     default_data_dir,
+    env_value,
     parse_accounts,
     parse_media_roots,
     safe_provider_failure,
@@ -70,7 +71,7 @@ _PROCESS_SCAN_POPEN = subprocess.Popen
 
 def _setting(value, name, default, cast, minimum=None):
     if value is None:
-        value = os.environ.get(name, default)
+        value = env_value(name, default)
     try:
         result = cast(value)
     except (TypeError, ValueError) as exc:
@@ -80,7 +81,7 @@ def _setting(value, name, default, cast, minimum=None):
     return result
 
 
-class WanService:
+class VideoGenService:
     def __init__(
         self, *, data_dir=None, accounts=None, media_roots=None, poll_seconds=15,
         idle_seconds=None, max_browsers=None, watchdog_seconds=None,
@@ -101,7 +102,7 @@ class WanService:
             if media_roots is not None else tuple(parse_media_roots())
         )
         if not configured_roots:
-            raise ServiceError("WAN_MEDIA_ROOTS must contain at least one directory")
+            raise ServiceError("VIDEOGEN_MEDIA_ROOTS must contain at least one directory")
         self._configured_accounts = frozenset(configured_accounts)
         self.store = JobStore(data_dir or default_data_dir())
         registry_path = self.store.data_dir / "browser-accounts.json"
@@ -173,7 +174,7 @@ class WanService:
                 fcntl.flock(self._service_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             self._service_lock.close()
-            raise ServiceError("another WAN service is already running", 409, "service_already_running") from exc
+            raise ServiceError("another VideoGen service is already running", 409, "service_already_running") from exc
         self.accounts = list(self.account_urls)
         self.account_labels = {account: account for account in self.accounts}
         self._profile_lock = threading.Lock()
@@ -188,6 +189,7 @@ class WanService:
         self._account_operations = {account: threading.Lock() for account in self.accounts}
         self._account_stop_events = {account: threading.Event() for account in self.accounts}
         self._account_wakeups = {account: threading.Event() for account in self.accounts}
+        self._account_refresh_requests = set()
         self._worker_threads = {}
         self._worker_heartbeats = {}
         self._last_busy_at = {account: time.monotonic() for account in self.accounts}
@@ -200,25 +202,25 @@ class WanService:
         self._supervisor_thread = None
         self._watchdog_thread = None
         self.idle_seconds = _setting(
-            idle_seconds, "WAN_SERVICE_IDLE_SECONDS", "120", float, 0,
+            idle_seconds, "VIDEOGEN_SERVICE_IDLE_SECONDS", "120", float, 0,
         )
         self.max_browsers = _setting(
-            max_browsers, "WAN_SERVICE_MAX_BROWSERS", "2", int, 1,
+            max_browsers, "VIDEOGEN_SERVICE_MAX_BROWSERS", "2", int, 1,
         )
         self.watchdog_seconds = _setting(
-            watchdog_seconds, "WAN_SERVICE_WATCHDOG_SECONDS", "30", float, 0.01,
+            watchdog_seconds, "VIDEOGEN_SERVICE_WATCHDOG_SECONDS", "30", float, 0.01,
         )
         self.browser_cpu_percent = _setting(
-            browser_cpu_percent, "WAN_SERVICE_BROWSER_CPU_PERCENT", "80", float, 1,
+            browser_cpu_percent, "VIDEOGEN_SERVICE_BROWSER_CPU_PERCENT", "80", float, 1,
         )
         self.browser_cpu_samples = _setting(
-            browser_cpu_samples, "WAN_SERVICE_BROWSER_CPU_SAMPLES", "3", int, 1,
+            browser_cpu_samples, "VIDEOGEN_SERVICE_BROWSER_CPU_SAMPLES", "3", int, 1,
         )
         self.worker_hung_seconds = _setting(
-            worker_hung_seconds, "WAN_SERVICE_WORKER_HUNG_SECONDS", "600", float, 1,
+            worker_hung_seconds, "VIDEOGEN_SERVICE_WORKER_HUNG_SECONDS", "600", float, 1,
         )
         self.routing_refresh_seconds = _setting(
-            routing_refresh_seconds, "WAN_SERVICE_ROUTING_REFRESH_SECONDS", "5", float, 0,
+            routing_refresh_seconds, "VIDEOGEN_SERVICE_ROUTING_REFRESH_SECONDS", "5", float, 0,
         )
         self.account_profiles = {
             account: {
@@ -309,14 +311,35 @@ class WanService:
         now = time.time()
         for value in records:
             value["stale"] = value["checked_at"] is None or now - value["checked_at"] > 120
-            if value["stale"]:
-                value["balance"] = None
+            value["balance_cached"] = value["stale"] and value["balance"] is not None
         if account is None:
             return records
         result = next((value for value in records if value["id"] == account), None)
         if result is None:
             raise ServiceError("Account not found.", 404, "not_found_error")
         return result
+
+    def refresh_account(self, account):
+        """Refresh one account on demand while retaining its last-known state."""
+        if account not in self.account_urls:
+            raise ServiceError("Account not found.", 404, "not_found_error")
+        with self._profile_lock:
+            profile = dict(self.account_profiles.get(account) or {})
+        previous = profile.get("checked_at") or 0
+        with self._accounts_lock:
+            if not self._running or self.stop_event.is_set():
+                return self.account_snapshot(account)
+            self._account_refresh_requests.add(account)
+        self._wake_account(account)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            snapshot = self.account_snapshot(account)
+            if (snapshot.get("checked_at") or 0) > previous:
+                return snapshot
+            self.stop_event.wait(0.1)
+        snapshot = self.account_snapshot(account)
+        snapshot["refresh_pending"] = True
+        return snapshot
 
     def _refresh_account(self, ms, account):
         # Never publish a name/balance before verifying the bound browser identity.
@@ -567,7 +590,7 @@ class WanService:
             self._wake_account(previous["account"])
             return previous, False
 
-        job_id = "wan_" + uuid.uuid4().hex
+        job_id = "videogen_" + uuid.uuid4().hex
         job_dir = self.store.jobs_dir / job_id
         input_dir = job_dir / "inputs"
         job_dir.mkdir(mode=0o700)
@@ -789,7 +812,7 @@ class WanService:
         }
         profile = next((p for p in self.account_snapshot() if p["id"] == job["account"]), None)
         connection = "unconfigured" if profile is None else profile["status"]
-        unavailable = profile is None or connection != "connected" or profile["stale"]
+        unavailable = profile is None or connection != "connected"
         peers = self.store.account_jobs(job["account"])
         uncertain = next((p for p in peers if p["status"] in ("submitting", "unknown_submission")), None)
         next_job = self.store.next_for_account(job["account"])
@@ -937,7 +960,7 @@ class WanService:
                     if not isinstance(target, str) or target not in self.accounts:
                         raise ServiceError("account must be a configured account ID")
                     p = self.account_snapshot(target)
-                    if target in self._pending_accounts or self.logins.is_active(target) or p["status"] != "connected" or p["stale"]:
+                    if target in self._pending_accounts or self.logins.is_active(target) or p["status"] != "connected":
                         raise ServiceError("目标账号当前不可用。", 409, "account_unavailable")
                     self.store.update(job_id, account=target, error=None)
                     self._wake_account(target)
@@ -1452,7 +1475,7 @@ class WanService:
 
     def _start_supervisor(self):
         supervisor = threading.Thread(
-            target=self._supervisor_loop, daemon=True, name="wan-browser-supervisor",
+            target=self._supervisor_loop, daemon=True, name="videogen-browser-supervisor",
         )
         supervisor.start()
         self._supervisor_thread = supervisor
@@ -1464,18 +1487,18 @@ class WanService:
             try:
                 self._supervise_accounts()
             except Exception:
-                print("WAN browser supervisor: transient scheduling failure", flush=True)
+                print("VideoGen browser supervisor: transient scheduling failure", flush=True)
 
     def _supervise_accounts(self):
         if not self._running:
             return
         accounts = self.store.browser_accounts() & set(self.accounts)
         for account in sorted(accounts):
-            self._wake_account(account)
+            self._start_account_worker(account)
 
     def _start_watchdog(self):
         watchdog = threading.Thread(
-            target=self._watchdog_loop, daemon=True, name="wan-browser-watchdog",
+            target=self._watchdog_loop, daemon=True, name="videogen-browser-watchdog",
         )
         watchdog.start()
         self._watchdog_thread = watchdog
@@ -1487,7 +1510,7 @@ class WanService:
             try:
                 self._watchdog_once()
             except Exception:
-                print("WAN browser watchdog: transient check failure", flush=True)
+                print("VideoGen browser watchdog: transient check failure", flush=True)
 
     def _watchdog_once(self):
         now = time.monotonic()
@@ -1519,7 +1542,7 @@ class WanService:
                 and not self.logins.is_active(account)
             ):
                 print(
-                    f"WAN browser watchdog: recycling {account} at {cpu:.1f}% CPU",
+                    f"VideoGen browser watchdog: recycling {account} at {cpu:.1f}% CPU",
                     flush=True,
                 )
                 recycle.add(account)
@@ -1531,7 +1554,7 @@ class WanService:
                 continue
             heartbeat = self._worker_heartbeats.get(account, now)
             if now - heartbeat > self.worker_hung_seconds:
-                print(f"WAN browser watchdog: worker {account} is unresponsive", flush=True)
+                print(f"VideoGen browser watchdog: worker {account} is unresponsive", flush=True)
                 recycle.add(account)
         for account in recycle:
             self._browser_watchdog_state.pop(account, None)
@@ -1621,11 +1644,11 @@ class WanService:
         with self._accounts_lock:
             if account not in self.account_urls or self.stop_event.is_set():
                 return
-            wakeup = self._account_wakeups.setdefault(account, threading.Event())
-            wakeup.set()
             existing = self._worker_threads.get(account)
             if existing is not None and existing.is_alive():
                 return
+            wakeup = self._account_wakeups.setdefault(account, threading.Event())
+            wakeup.set()
             stop_signal = threading.Event()
             self._account_stop_events[account] = stop_signal
             profile = self.account_profiles.get(account)
@@ -1633,7 +1656,7 @@ class WanService:
                 profile["status"] = "connecting"
             worker = threading.Thread(
                 target=self._worker, args=(account, stop_signal), daemon=True,
-                name=f"wan-worker-{self.account_labels.get(account, account)}",
+                name=f"videogen-worker-{self.account_labels.get(account, account)}",
             )
             self._worker_threads[account] = worker
             self._worker_heartbeats[account] = time.monotonic()
@@ -1691,7 +1714,7 @@ class WanService:
     def _ensure_managed_browser(self, account, *, headless=True):
         with self._accounts_lock:
             if self.stop_event.is_set():
-                raise ServiceError("WAN 服务正在停止。", 503)
+                raise ServiceError("VideoGen 服务正在停止。", 503)
             process = self._browser_processes.get(account)
             if process is not None and process.poll() is None:
                 if self._browser_modes.get(account) == headless:
@@ -1820,6 +1843,7 @@ class WanService:
             self._account_operations.pop(account, None)
             self._account_stop_events.pop(account, None)
             self._account_wakeups.pop(account, None)
+            self._account_refresh_requests.discard(account)
             self._last_busy_at.pop(account, None)
             with self._profile_lock:
                 self.account_profiles.pop(account, None)
@@ -1881,6 +1905,7 @@ class WanService:
             self._account_operations.pop(account, None)
             self._account_stop_events.pop(account, None)
             self._account_wakeups.pop(account, None)
+            self._account_refresh_requests.discard(account)
             self._last_busy_at.pop(account, None)
             self._worker_heartbeats.pop(account, None)
             with self._profile_lock:
@@ -1957,9 +1982,13 @@ class WanService:
                                 if self.logins.is_active(account):
                                     break
                                 job = self.store.next_for_account(account)
+                                with self._accounts_lock:
+                                    force_refresh = account in self._account_refresh_requests
+                                    if force_refresh:
+                                        self._account_refresh_requests.discard(account)
                                 if job is not None:
                                     self.store.verify_identity(account, ms.identity())
-                                    if now - refreshed_at >= 60:
+                                    if force_refresh or now - refreshed_at >= 60:
                                         self._refresh_account(ms, account)
                                         refreshed_at = now
                                     if job["status"] == "queued":
@@ -1973,9 +2002,9 @@ class WanService:
                                         refreshed_at = 0.0
                                     last_busy = time.monotonic()
                                     self._last_busy_at[account] = last_busy
-                                elif refreshed_at == 0.0:
-                                    # Refresh exactly once after login/wakeup, then
-                                    # let an idle browser sit without API traffic.
+                                elif refreshed_at == 0.0 or force_refresh:
+                                    # Refresh once after login/wakeup or on demand,
+                                    # then let an idle browser avoid periodic traffic.
                                     self.store.verify_identity(account, ms.identity())
                                     self._refresh_account(ms, account)
                                     refreshed_at = now
@@ -2020,7 +2049,7 @@ class WanService:
                 job = self.store.next_for_account(account)
                 if job:
                     self.store.update(job["id"], error=str(exc))
-            print(f"WAN worker {self.account_labels.get(account, account)}: {type(exc).__name__}", flush=True)
+            print(f"VideoGen worker {self.account_labels.get(account, account)}: {type(exc).__name__}", flush=True)
             self.stop_event.wait(min(self.poll_seconds, 15))
         finally:
             if (
@@ -2163,6 +2192,10 @@ class WanService:
             actual_metadata=json.dumps(actual, ensure_ascii=False),
             completed_at=time.time(), provider_url=None, download_attempts=0, error=None, failure_details=None,
         )
+
+
+# Deprecated compatibility alias; use VideoGenService for new code.
+WanService = VideoGenService
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// 本地 WAN Python 服务的 HTTP 客户端封装。
+// 本地 VideoGen Python 服务的 HTTP 客户端封装。
 //
 // 为什么显式设置 redirect: "error" 并采用 .partial 原子重命名：
 //   1. 本地服务只监听 loopback，拒绝 3xx 跳转可避免将请求头转发到外部地址；
@@ -25,11 +25,12 @@ export function headers(options) {
 }
 
 export async function request(options, path, init = {}) {
+  const { timeoutMs = 10_000, ...requestInit } = init
   const response = await fetch(`${serviceUrl(options)}${path}`, {
-    ...init,
-    headers: { ...headers(options), ...(init.headers || {}) },
+    ...requestInit,
+    headers: { ...headers(options), ...(requestInit.headers || {}) },
     redirect: "error",
-    signal: AbortSignal.any([init.signal, AbortSignal.timeout(10_000)].filter(Boolean)),
+    signal: AbortSignal.any([requestInit.signal, AbortSignal.timeout(timeoutMs)].filter(Boolean)),
   })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
@@ -43,7 +44,7 @@ export async function streamFile(options, route, output, signal) {
   const response = await fetch(`${serviceUrl(options)}${route}`, { headers: headers(options), signal, redirect: "error" })
   if (!response.ok || !response.body) {
     await response.body?.cancel()
-    throw new Error(`WAN content download returned HTTP ${response.status}`)
+    throw new Error(`VideoGen content download returned HTTP ${response.status}`)
   }
   await pipeline(Readable.fromWeb(response.body), createWriteStream(`${output}.partial`, { flags: "wx", mode: 0o600 }), { signal })
   signal.throwIfAborted()

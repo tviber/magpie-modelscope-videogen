@@ -26,8 +26,8 @@ ModelScope AIGC video generation does not currently provide an inference API. Re
 
 The plugin therefore has two cooperating parts:
 
-1. **Local Python service (`magpie-wan-service`)**: binds to `127.0.0.1:8765` by default, launches headless Chrome only when a job, login, or quote needs it, queues jobs, persists state in SQLite, and downloads results. Idle sessions are reaped automatically.
-2. **Magpie plugin (`index.mjs`)**: exposes 14 `videogen_*` tools for generation, status checks, downloads, estimates, and LoRA search. A submission immediately returns a job ID, so the conversation is not blocked while generation runs.
+1. **Local Python service (`magpie-videogen-service`)**: binds to `127.0.0.1:8765` by default, launches headless Chrome only when a job, login, or quote needs it, queues jobs, persists state in SQLite, and downloads results. Idle sessions are reaped automatically.
+2. **Magpie plugin (`index.mjs`)**: exposes 15 `videogen_*` tools for generation, status checks, downloads, estimates, account refresh, and LoRA search. A submission immediately returns a job ID, so the conversation is not blocked while generation runs.
 
 Logging in briefly opens a Chrome window for SMS or slider verification. After verification, the window closes and the service returns to headless mode; there is no need to copy cookies manually.
 
@@ -46,15 +46,15 @@ source .venv/bin/activate
 pip install -e .
 
 # Create an image directory, generate startup instructions, and check the environment
-magpie-wan-service init --media-dir ~/Pictures/wan-inputs
-magpie-wan-service doctor
+magpie-videogen-service init --media-dir ~/videogen-inputs
+magpie-videogen-service doctor
 ```
 
 After `doctor` passes, start the local service using the environment variables printed by `init`:
 
 ```bash
-export WAN_MEDIA_ROOTS=~/Pictures/wan-inputs
-magpie-wan-service
+export VIDEOGEN_MEDIA_ROOTS=~/videogen-inputs
+magpie-videogen-service
 ```
 
 ### Step 2: Install the plugin in Magpie
@@ -80,7 +80,7 @@ To add multiple accounts, repeat **Log in to a new account**. **Balanced VideoGe
 Tell Magpie what you want in natural language. For example:
 
 * **Text-to-video**: `Generate a 5-second video with minimax-h3: neon reflections on a rainy Tokyo street, slow dolly-in`
-* **Image-to-video / first and last frames**: `Make a 5-second transition video from /Users/me/Pictures/wan-inputs/start.png to end.png with wan2.1-flf2v-14b`
+* **Image-to-video / first and last frames**: `Make a 5-second transition video from /Users/me/videogen-inputs/start.png to end.png with wan2.1-flf2v-14b`
 * **Estimate before generating**: `Estimate the magicube cost for a 5-second 720p video with wan2.2-i2v-a14b; do not submit it`
 * **Use a LoRA**: `Search for a cinematic LoRA compatible with wan2.2-i2v-a14b, then generate from the first frame`
 * **Check progress and get the result**: after submission, you receive a `job_id`. Ask Magpie to check its progress or download the result. The download includes the MP4, keyframe previews, and an HTML preview page.
@@ -89,10 +89,10 @@ Tell Magpie what you want in natural language. For example:
 
 | Issue | What to check |
 | --- | --- |
-| Browser not found | Run `magpie-wan-service doctor` and confirm Google Chrome or Chromium is installed |
-| Image is outside the allowed directories | The service only reads files under `WAN_MEDIA_ROOTS`; move the image there or set `copy_to_media_root=true` in the call |
+| Browser not found | Run `magpie-videogen-service doctor` and confirm Google Chrome or Chromium is installed |
+| Image is outside the allowed directories | The service only reads files under `VIDEOGEN_MEDIA_ROOTS`; move the image there or set `copy_to_media_root=true` in the call |
 | Account expired or balance unavailable | Click **Log in to a new account** in Magpie to refresh the session, or run `videogen_diagnose` to check service and plugin versions |
-| Port conflict or service is not running | Check whether `127.0.0.1:8765` is occupied. Set `WAN_SERVICE_PORT` to use another port and point the plugin's `serverUrl` to the same address |
+| Port conflict or service is not running | Check whether `127.0.0.1:8765` is occupied. Set `VIDEOGEN_SERVICE_PORT` to use another port and point the plugin's `serverUrl` to the same address |
 | Existing accounts are missing after an upgrade | The internal provider ID is fixed as `modelscope-wan`; changing the package name does not remove accounts. See the advanced guide if you changed the data directory |
 
 ## What this project intentionally does not do
@@ -103,6 +103,6 @@ Tell Magpie what you want in natural language. For example:
 
 ## Advanced documentation and privacy
 
-* Advanced configuration (manual CDP port handoff, multi-account routing, full reference for all 14 tools, `unknown_submission` reconciliation, architecture, and modules): see [ADVANCED.md](ADVANCED.md).
+* Advanced configuration (manual CDP port handoff, multi-account routing, full reference for all 15 tools, `unknown_submission` reconciliation, architecture, and modules): see [ADVANCED.md](ADVANCED.md).
 * Local data and privacy: see [PRIVACY.md](PRIVACY.md).
 * License: MIT, see [LICENSE](LICENSE).
