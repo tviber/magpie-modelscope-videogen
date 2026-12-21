@@ -235,6 +235,19 @@ class MS:
             "Type": "AIGC_COVER_IMAGE",
         })["Data"]["DownloadUrl"]
 
+    def _checkpoint_show_info(self, model):
+        """The `modelArgs.checkpointShowInfo` the ModelScope web UI sends with every submit:
+        the checkpoint path taken from the template's modelUrl, e.g.
+        modelscope://Wan-AI/Wan2.2-I2V-A14B-BF16?revision=master -> Wan-AI/Wan2.2-I2V-A14B-BF16."""
+        entry = self.models.get(model) or {}
+        url = str(entry.get("modelUrl") or "")
+        if url.startswith("modelscope://"):
+            url = url[len("modelscope://"):]
+        url = url.split("?", 1)[0].strip()
+        if url:
+            return url
+        return str((entry.get("model_id") or {}).get("path") or "").strip() or None
+
     def request(self, model, start_url, end_url, prompt, seconds, *, width=None, height=None,
                 style=None, negative_prompt=None, seed=-1, mode="i2v", accelerate_lora=False,
                 num_inference_steps=None, guidance_scale=None, loras=None,
@@ -245,12 +258,18 @@ class MS:
             prompt_args["prompt"] = f"{prompt}. {style}"
         if negative_prompt is not None:
             prompt_args["negativePrompt"] = negative_prompt
+        model_args = {
+            "checkpointModelVersionId": checkpoint_version_id or self.models[model]["versionId"],
+            "loraArgs": [{"modelVersionId": l["model_version_id"], "scale": l.get("scale", 1)} for l in loras or []],
+        }
+        show_info = self._checkpoint_show_info(model)
+        if show_info:
+            model_args["checkpointShowInfo"] = show_info
         request = {
             "predictType": "TXT_2_VIDEO" if mode == "t2v" else "IMG_2_VIDEO",
             "promptArgs": prompt_args,
             "basicDiffusionArgs": {"width": width, "height": height, "totalSeconds": seconds, "seed": seed},
-            "modelArgs": {"checkpointModelVersionId": checkpoint_version_id or self.models[model]["versionId"],
-                          "loraArgs": [{"modelVersionId": l["model_version_id"], "scale": l.get("scale", 1)} for l in loras or []]},
+            "modelArgs": model_args,
             "videoInferenceArgs": {"accelerateLora": accelerate_lora},
             "addWaterMark": add_watermark,
         }
