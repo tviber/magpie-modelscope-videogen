@@ -38,27 +38,25 @@ from .store import JobStore
 from .validation import (
     ACTIVE_STATES,
     DEFAULT_MODEL,
-    IMAGE_MODELS,
-    LAST_FRAME_MODELS,
+    LEGACY_MODEL_ALIASES,
     MAX_BODY_BYTES,
     MAX_DURATION_SECONDS,
     MAX_FRAME_BYTES,
     MAX_PROJECT_CHARS,
     MAX_PROMPT_CHARS,
     MAX_STYLE_CHARS,
-    MODEL_ALIASES,
-    MODEL_IDS,
     PROTOCOL_VERSION,
     PUBLIC_STATUS,
     TERMINAL_PROVIDER_STATES,
-    TEXT_MODELS,
     ServiceError,
     _fingerprint,
     _infer_dimensions,
     _parse_size,
     _validate_frame,
+    bootstrap_model_catalog,
     default_data_dir,
     env_value,
+    model_catalog_from_template,
     parse_accounts,
     parse_media_roots,
     safe_provider_failure,
@@ -285,6 +283,11 @@ class VideoGenService:
         self.store.configure_accounts(self.accounts)
         self.media_roots = configured_roots
         self.poll_seconds = max(2, int(poll_seconds))
+        # ModelScope video models + their parameters, fetched from defaultTemplateV2 when an
+        # account connects (persisted so a restart keeps the last known catalog).
+        self.model_catalog = {}
+        self.model_catalog_meta = None
+        self._load_model_catalog()
         self.stop_event = threading.Event()
         self.workers = []
         from .login import LoginManager
@@ -309,6 +312,9 @@ class VideoGenService:
             result[name] = value
         if result["accelerate_lora"] and model != "minimax-h3":
             raise ServiceError("LoRA acceleration is supported only for minimax-h3")
+        if model == "minimax-h3" and not result["accelerate_lora"]:
+            # 4-step LoRA acceleration is the cheap mode; a plain H3 run wastes magicubes.
+            raise ServiceError("minimax-h3 requires accelerate_lora=true (4-step LoRA acceleration)")
         for name in ("checkpoint_version_id", "vae_version_id", "num_inference_steps"):
             value = body.get(name)
             if value is not None:
@@ -347,14 +353,20 @@ class VideoGenService:
         result["loras"] = clean
         return result
 
-    @staticmethod
-    def _normalize_model(model):
+    def _normalize_model(self, model):
         if isinstance(model, str) and "/" in model:
             model = model.rsplit("/", 1)[-1]
-        if not isinstance(model, str) or model not in MODEL_ALIASES:
-            choices = ", ".join(MODEL_IDS)
-            raise ServiceError(f"model must be one of: {choices}")
-        return model if model in MODEL_IDS else next(k for k, v in MODEL_IDS.items() if v == model)
+        catalog = self.active_model_catalog()
+        if isinstance(model, str):
+            if model in catalog:
+                return model
+            if model in LEGACY_MODEL_ALIASES:
+                model = LEGACY_MODEL_ALIASES[model]
+            for alias, spec in catalog.items():
+                if spec.get("sub_value") == model:
+                    return alias
+        choices = ", ".join(catalog)
+        raise ServiceError(f"model must be one of: {choices}")
 
     @staticmethod
     def account_summary(records):
@@ -734,7 +746,13 @@ class VideoGenService:
         deadline = time.monotonic() + (15 if managed else 0)
         while True:
             try:
-                return ms_provider.connect(playwright, self.account_urls[account])
+                ms = ms_provider.connect(playwright, self.account_urls[account])
+                # ModelScope's defaultTemplateV2 is the source of truth for which video
+                # models exist and what defaults/sizes they accept.
+                models = getattr(ms, "models", None)
+                if isinstance(models, dict):
+                    self._learn_model_catalog(account, models)
+                return ms
             except Exception:
                 if (
                     not managed
@@ -779,12 +797,13 @@ class VideoGenService:
             raise ServiceError("preferred_account must be one of the configured account IDs")
 
         model = self._normalize_model(body.get("model", DEFAULT_MODEL))
+        model_spec = self.active_model_catalog()[model]
         mode = body.get("mode", "i2v")
         if mode not in ("i2v", "t2v"):
             raise ServiceError("mode must be i2v or t2v")
-        if mode == "t2v" and model not in TEXT_MODELS:
+        if mode == "t2v" and "t2v" not in model_spec["modes"]:
             raise ServiceError("this model does not support text-to-video")
-        if mode == "i2v" and model not in IMAGE_MODELS:
+        if mode == "i2v" and not ({"i2v", "flf2v"} & set(model_spec["modes"])):
             raise ServiceError("this model requires text-to-video mode")
         first_value = body.get("first_frame", body.get("image"))
         last_value = body.get("last_frame")
@@ -815,8 +834,8 @@ class VideoGenService:
         if not duration_float.is_integer() or not 1 <= duration_float <= MAX_DURATION_SECONDS:
             raise ServiceError("seconds must be a whole number from 1 to 10")
         seconds = int(duration_float)
-        if last_path is not None and model not in LAST_FRAME_MODELS:
-            raise ServiceError("last_frame is supported only by wan2.1-flf2v-14b, minimax-h3 and ltx-2.3")
+        if last_path is not None and not model_spec.get("last_frame_supported"):
+            raise ServiceError("this model does not support last_frame")
         style = body.get("style")
         negative_prompt = body.get("negative_prompt")
         for name, value in (("style", style), ("negative_prompt", negative_prompt)):
@@ -1356,34 +1375,80 @@ class VideoGenService:
             "affected_jobs": [dict(r) for r in rows if r["account"] in unhealthy or r["status"] == "unknown_submission"],
         }
 
+    def _catalog_path(self):
+        return self.store.data_dir / "model-catalog.json"
+
+    def _load_model_catalog(self):
+        try:
+            payload = json.loads(self._catalog_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if isinstance(models, dict) and models:
+            self.model_catalog = models
+            self.model_catalog_meta = {"fetched_at": payload.get("fetched_at"), "account": payload.get("account")}
+
+    def active_model_catalog(self):
+        """alias -> model spec. The catalog fetched from ModelScope's defaultTemplateV2 wins;
+        the static bootstrap table is only used before the first fetch."""
+        return self.model_catalog or bootstrap_model_catalog()
+
+    def _learn_model_catalog(self, account, models):
+        """Remember the video models the signed-in account's ModelScope template offers."""
+        catalog = model_catalog_from_template(models)
+        if not catalog or catalog == self.model_catalog:
+            return
+        self.model_catalog = catalog
+        self.model_catalog_meta = {"fetched_at": time.time(), "account": account}
+        try:
+            self._catalog_path().write_text(json.dumps({
+                "fetched_at": self.model_catalog_meta["fetched_at"], "account": account, "models": catalog,
+            }, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _provider_model_id(self, model):
+        """The sub_value ModelScope expects for a public model alias (or legacy alias/sub_value)."""
+        return self.active_model_catalog()[self._normalize_model(model)]["sub_value"]
+
     def models(self):
         with self.store._connect() as db:
             rows = db.execute("SELECT model,MAX(completed_at) AS last_success FROM jobs WHERE status='completed' GROUP BY model").fetchall()
         successes = {r["model"]: r["last_success"] for r in rows}
+        catalog = self.active_model_catalog()
+        source = "modelscope_defaultTemplateV2" if self.model_catalog else "bootstrap"
         return {
             "object": "list",
             "data": [
                 {
                     "id": alias, "object": "model", "created": 0, "owned_by": "modelscope", "kind": "video",
-                    "first_frame_required": alias not in TEXT_MODELS,
-                    "image_to_video_supported": alias in IMAGE_MODELS,
-                    "text_to_video_supported": alias in TEXT_MODELS,
-                    "last_frame_supported": alias in LAST_FRAME_MODELS,
-                    "acceleration_supported": alias == "minimax-h3",
-                    "acceleration_default": alias == "minimax-h3",
-                    "acceleration_steps": 4 if alias == "minimax-h3" else None,
-                    "generation_parameters": (["accelerate_lora"] if alias == "minimax-h3" else []) + [
+                    "name": spec.get("name") or alias, "sub_value": spec.get("sub_value"),
+                    "version_id": spec.get("version_id"),
+                    "modes": spec.get("modes") or [],
+                    "first_frame_required": bool(spec.get("first_frame_required")),
+                    "image_to_video_supported": bool(spec.get("image_to_video_supported")),
+                    "text_to_video_supported": bool(spec.get("text_to_video_supported")),
+                    "last_frame_supported": bool(spec.get("last_frame_supported")),
+                    "acceleration_supported": bool(spec.get("acceleration_supported")),
+                    "acceleration_default": bool(spec.get("acceleration_default")),
+                    "acceleration_steps": spec.get("acceleration_steps"),
+                    "generation_parameters": (["accelerate_lora"] if spec.get("acceleration_supported") else []) + [
                         "num_inference_steps", "guidance_scale", "loras",
                         "checkpoint_version_id", "vae_version_id", "add_watermark", "seed", "negative_prompt",
                     ],
+                    "defaults": spec.get("defaults") or {},
+                    "sizes": spec.get("sizes") or [],
+                    "default_negative_prompt": spec.get("default_negative_prompt"),
                     "seconds": {"min": 1, "max": MAX_DURATION_SECONDS},
                     "dimensions": {"min": 256, "max": 1536, "multiple_of": 16, "preserve_aspect_ratio": True},
-                    "limits_source": "adapter_validation_not_live_provider_guarantee",
+                    "catalog_source": source,
+                    "catalog_fetched_at": (self.model_catalog_meta or {}).get("fetched_at") if self.model_catalog else None,
+                    "limits_source": "modelscope_defaultTemplateV2" if self.model_catalog else "adapter_validation_not_live_provider_guarantee",
                     "provider_verified_at": None,
                     "last_local_download_success_at": successes.get(alias),
                     "quality_acceptance": "not_evaluated",
                 }
-                for alias in MODEL_IDS
+                for alias, spec in catalog.items()
             ],
         }
 
@@ -1414,10 +1479,10 @@ class VideoGenService:
                         raise ServiceError("Invalid model_type or query")
                     if any(isinstance(v, bool) or not isinstance(v, int) for v in (page, count)) or not 1 <= page <= 10000 or not 1 <= count <= 50:
                         raise ServiceError("page must be positive; page_size must be from 1 to 50")
-                    return ms.catalog(MODEL_IDS[model], kind, query, page, count)
+                    return ms.catalog(self._provider_model_id(model), kind, query, page, count)
                 spec = self._submit(body, quote_only=True)
                 request = ms.request(
-                    MODEL_IDS[spec["model"]], None, None, spec["prompt"], spec["seconds"],
+                    self._provider_model_id(spec["model"]), None, None, spec["prompt"], spec["seconds"],
                     width=spec["width"], height=spec["height"], style=spec["style"],
                     negative_prompt=spec["negative_prompt"], seed=spec["seed"], **spec["generation_params"],
                 )
@@ -2463,7 +2528,7 @@ class VideoGenService:
             end_url = ms.upload(end_frame, job["width"], job["height"]) if end_frame else None
             stage = "request"
             request = ms.request(
-                MODEL_IDS[job["model"]], start_url, end_url, job["prompt"], job["seconds"],
+                self._provider_model_id(job["model"]), start_url, end_url, job["prompt"], job["seconds"],
                 width=job["width"], height=job["height"], style=job["style"],
                 negative_prompt=job["negative_prompt"], seed=job["seed"],
                 **json.loads(job.get("generation_params") or "{}"),
