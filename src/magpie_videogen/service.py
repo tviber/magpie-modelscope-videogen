@@ -472,10 +472,17 @@ class VideoGenService:
                     running_states,
                 ).fetchall()
             }
+        with self._accounts_lock:
+            holders = set(self._account_slots)
+        free_slots = max(0, self.max_browsers - len(holders))
         scheduled, skipped = [], []
         for item in accounts:
             account = item["id"]
             if item["health"] == "disabled" or item.get("enabled") is False:
+                skipped.append(account)
+            elif item.get("needs_relogin") or item["health"] in ("expired", "blocked"):
+                # Re-verifying an expired session can only fail with 401. Waking it would burn
+                # a browser slot that a healthy (freshly logged-in) account needs.
                 skipped.append(account)
             elif item["health"] == "refreshing":
                 skipped.append(account)
@@ -483,8 +490,14 @@ class VideoGenService:
                 skipped.append(account)
             elif account in active:
                 skipped.append(account)
+            elif account in holders:
+                # Its worker already holds a browser slot; only wake it to re-verify.
+                scheduled.append(account)
+            elif free_slots <= 0:
+                skipped.append(account)
             else:
                 scheduled.append(account)
+                free_slots -= 1
         with self._accounts_lock:
             if not self._running or self.stop_event.is_set():
                 scheduled = []
@@ -2000,6 +2013,17 @@ class VideoGenService:
             or time.monotonic() - last_busy >= self.idle_seconds
         )
 
+    def _reclaimable_holders(self, holders, counts):
+        """Slot holders whose browser may be reclaimed: no active job, not logging in, and not
+        healthy. A healthy account's headless browser holds the only copy of the session cookie
+        from its login handoff (login.py add_cookies), so it must never be evicted just to give
+        its slot to another account — only expired / error / blocked / unverified ones may be."""
+        return {
+            holder for holder in holders
+            if not counts.get(holder, 0) and not self.logins.is_active(holder)
+            and self.account_snapshot(holder).get("health") not in ("ok", "refreshing")
+        }
+
     def _acquire_account_slot(self, account, stop_signal):
         while not self.stop_event.is_set() and not stop_signal.is_set():
             self._worker_heartbeats[account] = time.monotonic()
@@ -2015,9 +2039,10 @@ class VideoGenService:
                     return True
                 holders = [name for name in self._account_slots if name != account]
             counts = self.store.browser_counts(holders) if holders else {}
+            reclaimable = self._reclaimable_holders(holders, counts)
             idle = next((
                 holder for holder in sorted(holders, key=lambda name: self._last_busy_at.get(name, 0))
-                if not counts.get(holder, 0) and not self.logins.is_active(holder)
+                if holder in reclaimable
             ), None)
             if idle:
                 self._account_stop_events.get(idle, threading.Event()).set()
