@@ -2060,6 +2060,35 @@ class VideoGenService:
             self._account_slots.discard(account)
             self._slot_condition.notify_all()
 
+    @staticmethod
+    def _clear_stale_chrome_singletons(profile):
+        """Chrome leaves SingletonLock/Cookie/Socket behind when it is killed (a crash, a
+        recycled browser, a crashed profile). A lock that still names a dead pid makes the
+        next launch print "profile is already in use" and exit at once, which surfaces as
+        「浏览器启动失败」. Remove those files only when the pid they name is really gone."""
+        lock = profile / "SingletonLock"
+        try:
+            target = os.readlink(lock)
+        except OSError:
+            return
+        pid = None
+        head, _, tail = str(target).rpartition("-")
+        if head and tail.isdigit():
+            pid = int(tail)
+        if pid is not None and pid > 1:
+            try:
+                os.kill(pid, 0)
+                return  # the owner is still alive: leave its lock alone
+            except ProcessLookupError:
+                pass
+            except (PermissionError, OSError):
+                return
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            try:
+                (profile / name).unlink()
+            except OSError:
+                pass
+
     def _ensure_managed_browser(self, account, *, headless=True):
         with self._accounts_lock:
             if self.stop_event.is_set():
@@ -2077,6 +2106,7 @@ class VideoGenService:
             profile = self._profiles_dir / account
             if not profile.is_dir():
                 raise ServiceError("账号的浏览器目录不存在，请恢复原目录。", 409)
+            self._clear_stale_chrome_singletons(profile)
             self._ensure_browser_capacity(account)
             # A managed endpoint is local and gets a new free port on each restart.
             excluded_ports = {
