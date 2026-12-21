@@ -122,6 +122,44 @@ def test_repeat_login_refreshes_original_account_without_moving_jobs(monkeypatch
     service._account_operations['old'].release()
 
 
+def test_repeat_login_waits_for_managed_original_browser_to_open_cdp(monkeypatch):
+    from magpie_videogen import provider
+
+    service = Mock()
+    service.stop_event = threading.Event()
+    service.account_urls = {'old': 'http://127.0.0.1:9223', 'new': 'http://127.0.0.1:9224'}
+    service._startup_accounts = set()
+    service._account_operations = {'old': threading.Lock()}
+    service.store.account_for_identity.return_value = 'old'
+    task = LoginTask(
+        SimpleNamespace(service=service, is_active=lambda _: False), 'new', True, 60,
+    )
+    ms = Mock()
+    ms.identity.return_value = 'Id:123'
+    ms.pg.context.cookies.return_value = [
+        {'domain': '.modelscope.cn', 'name': 'session', 'value': 'fixture'},
+    ]
+    page = Mock(url='https://modelscope.cn/')
+    browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[page])])
+    pw = Mock()
+    pw.chromium.connect_over_cdp.side_effect = [
+        ConnectionError('CDP is not ready'), ConnectionError('CDP is not ready'), browser,
+    ]
+    restored = Mock()
+    monkeypatch.setattr(provider, 'MS', Mock(return_value=restored))
+    sleep = Mock()
+    monkeypatch.setattr('magpie_videogen.login.time.sleep', sleep)
+
+    task.handoff(pw, Mock(), ms)
+
+    assert task.state == 'completed'
+    assert task.snapshot()['result_account'] == 'old'
+    assert pw.chromium.connect_over_cdp.call_count == 3
+    assert sleep.call_count == 2
+    service._ensure_managed_browser.assert_called_once_with('old')
+    service._refresh_account.assert_called_once_with(restored, 'old')
+
+
 def test_repeat_login_identity_failure_does_not_touch_existing_cookies(monkeypatch):
     from magpie_videogen.service import ServiceError
     service = Mock()

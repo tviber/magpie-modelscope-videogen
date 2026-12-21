@@ -46,11 +46,21 @@ class LoginTask:
         return self.state not in TERMINAL
 
     def connect(self, pw):
+        return self.connect_account(pw, self.account, self.deadline)
+
+    def connect_account(self, pw, account, deadline):
+        """Wait for a CDP endpoint to become ready without exceeding the task deadline."""
         while self.live():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
             try:
-                return pw.chromium.connect_over_cdp(self.service.account_urls[self.account], timeout=2000)
+                return pw.chromium.connect_over_cdp(
+                    self.service.account_urls[account],
+                    timeout=max(100, int(min(2.0, remaining) * 1000)),
+                )
             except Exception:
-                time.sleep(0.25)
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
         return None
 
     def authenticated(self, browser):
@@ -138,12 +148,19 @@ class LoginTask:
             self.service.store.verify_identity(account, ms.identity())
             cookies = ms.pg.context.cookies()
             self.service.store.verify_identity(account, ms.identity())
-            if account not in self.service._startup_accounts:
+            managed = account not in self.service._startup_accounts
+            if managed:
                 self.service._ensure_managed_browser(account)
-            try:
-                browser = pw.chromium.connect_over_cdp(self.service.account_urls[account], timeout=5000)
-            except Exception as exc:
-                raise ServiceError(f"已识别为原账号 {account}，但原浏览器未运行。请打开原账号浏览器后重试。", 409) from exc
+            wait_seconds = 15 if managed else 5
+            deadline = min(self.deadline, time.monotonic() + wait_seconds)
+            browser = self.connect_account(pw, account, deadline)
+            if browser is None:
+                if managed:
+                    raise ServiceError(
+                        f"已识别为原账号 {account}，但原账号浏览器启动超时。请稍后重试。",
+                        409,
+                    )
+                raise ServiceError(f"已识别为原账号 {account}，但原浏览器未运行。请打开原账号浏览器后重试。", 409)
             pages = [p for c in browser.contexts for p in c.pages if provider.trusted_url(p.url)]
             if not pages:
                 raise ServiceError("原账号浏览器需要保留 ModelScope 官网页面。", 409)
