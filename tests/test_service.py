@@ -890,6 +890,30 @@ def test_managed_account_avoids_configured_and_existing_browser_ports(tmp_path, 
     service.stop()
 
 
+def test_managed_browser_clears_a_stale_singleton_lock_before_launch(tmp_path, monkeypatch):
+    import os
+    import magpie_videogen.service as module
+    browser = tmp_path / "chrome"
+    browser.touch()
+    monkeypatch.setattr(module, "_browser_executable", lambda: browser)
+    monkeypatch.setattr(module, "_free_cdp_port", lambda **kwargs: 19457)
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *_args, **_kwargs: None)
+    service = make_service(tmp_path, {"account-1": "http://127.0.0.1:9223"})
+    profile = service.store.data_dir / "browser-profiles" / "account-3"
+    profile.mkdir(parents=True)
+    # Killed Chrome leaves a lock naming a dead pid -> next launch exits at once.
+    (profile / "SingletonLock").symlink_to("MacBookPro.lan-999999")
+    (profile / "SingletonCookie").symlink_to("12345")
+    service._ensure_managed_browser("account-3")
+    assert not (profile / "SingletonLock").exists()
+    assert not (profile / "SingletonCookie").exists()
+    # A lock naming a live pid belongs to a running browser and must be kept.
+    (profile / "SingletonLock").symlink_to(f"host-{os.getpid()}")
+    service._clear_stale_chrome_singletons(profile)
+    assert (profile / "SingletonLock").is_symlink()
+    service.stop()
+
+
 def test_saved_managed_account_is_reassigned_when_port_became_configured(tmp_path, monkeypatch):
     import json
     import magpie_videogen.service as module
