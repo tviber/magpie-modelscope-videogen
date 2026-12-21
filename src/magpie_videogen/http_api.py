@@ -82,7 +82,7 @@ def make_handler(service, token=None):
             if path == "/v1/media/roots":
                 return self._json(200, {"roots": [str(root) for root in service.media_roots]})
             if path == "/v1/accounts":
-                return self._json(200, {"accounts": service.account_snapshot()})
+                return self._json(200, service.account_overview())
             parts = [unquote(part) for part in path.strip("/").split("/")]
             if len(parts) == 3 and parts[:2] == ["v1", "accounts"]:
                 return self._json(200, service.account_snapshot(parts[2]))
@@ -227,6 +227,17 @@ def make_handler(service, token=None):
                     return self._json(exc.status, _error_payload(exc, exc.code))
                 except ValueError:
                     return self._json(400, _error_payload("Invalid login request"))
+            if path == "/v1/accounts/refresh-all":
+                if not self._check_auth():
+                    return
+                if self.headers.get("Origin"):
+                    return self._json(403, _error_payload("Use the Magpie account action."))
+                try:
+                    return self._json(200, service.refresh_all_accounts())
+                except ServiceError as exc:
+                    return self._json(exc.status, _error_payload(exc, exc.code))
+                except Exception:
+                    return self._json(500, _error_payload("Could not refresh accounts.", "server_error"))
             if len(parts) == 4 and parts[:2] == ["v1", "accounts"] and parts[3] == "refresh":
                 if not self._check_auth():
                     return

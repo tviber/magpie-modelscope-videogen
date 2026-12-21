@@ -231,19 +231,28 @@ class LoginManager:
                     self.tasks.pop(key)
             if sum(t.state not in TERMINAL for t in self.tasks.values()) >= 4:
                 raise ServiceError("已有多个登录窗口，请先完成或取消。", 409)
+            blocking_states = {
+                "uploading", "submitting", "in_progress", "download_pending", "unknown_submission",
+            }
             if account:
                 if account not in self.service.account_urls or account in self.service._startup_accounts:
                     raise ServiceError("此账号不是托管账号，请使用浏览器账号同步入口。", 400)
                 if self.is_active(account):
                     raise ServiceError("这个账号已有登录任务。", 409)
-                if self.service.store.active_counts([account]).get(account, 0):
+                if any(
+                    job.get("status") in blocking_states
+                    for job in self.service.store.account_jobs(account)
+                ):
                     raise ServiceError("账号有未完成的视频任务，请完成任务后再重新登录。", 409)
             else:
                 account = self.service.launch_browser_account(pending=True, headless=False)["id"]
             fresh = account in self.service._pending_accounts
             try:
                 with self.service._account_operations[account]:
-                    if self.service.store.active_counts([account]).get(account, 0):
+                    if any(
+                        job.get("status") in blocking_states
+                        for job in self.service.store.account_jobs(account)
+                    ):
                         raise ServiceError("账号有未完成的视频任务，请稍后重新登录。", 409)
                     task = LoginTask(self, account, fresh, timeout)
                     self.tasks[task.id] = task

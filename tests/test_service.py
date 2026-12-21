@@ -517,6 +517,117 @@ def test_refresh_account_returns_the_workers_fresh_state(tmp_path, monkeypatch):
     service.stop()
 
 
+def test_account_health_distinguishes_expired_blocked_and_browser_failures(tmp_path):
+    service = make_service(tmp_path)
+    initial = service.account_snapshot("account-1")
+    assert initial["health"] == "unverified"
+    assert initial["needs_relogin"] is False
+    assert initial["unavailable_since"] is None
+    assert initial["last_ok_at"] is None
+
+    ms = Mock()
+    ms.identity.return_value = "Id:123"
+    ms.profile.return_value = "Verified"
+    ms.balance.return_value = {"available_balance": 45}
+    service._refresh_account(ms, "account-1")
+    healthy = service.account_snapshot("account-1")
+    assert healthy["health"] == "ok"
+    assert healthy["error_code"] is None
+    assert healthy["hint"] is None
+    assert healthy["last_ok_at"] == healthy["checked_at"]
+
+    service._record_account_failure(
+        "account-1", provider.ModelScopeAPIError("/api/v1/users/login/info", 401),
+    )
+    expired = service.account_snapshot("account-1")
+    assert expired["health"] == "expired"
+    assert expired["needs_relogin"] is True
+    assert expired["error_code"] == "session_expired"
+    assert expired["hint"] == "会话已过期，请重新登录这个账号"
+    assert expired["unavailable_since"] is not None
+    assert expired["last_ok_at"] == healthy["last_ok_at"]
+
+    service._record_account_failure(
+        "account-1", ServiceError("identity changed", 409, "account_identity_mismatch"),
+    )
+    blocked = service.account_snapshot("account-1")
+    assert blocked["health"] == "blocked"
+    assert blocked["needs_relogin"] is True
+    assert blocked["error_code"] == "identity_mismatch"
+
+    service._record_account_failure(
+        "account-1", ServiceError("cannot start", 503, "browser_launch_failed"),
+    )
+    failed = service.account_snapshot("account-1")
+    assert failed["health"] == "error"
+    assert failed["needs_relogin"] is False
+    assert failed["error_code"] == "browser_launch_failed"
+    assert "浏览器启动失败" in failed["hint"]
+    service.stop()
+
+
+def test_refresh_all_schedules_idle_accounts_and_skips_running_generations(tmp_path, monkeypatch):
+    service = make_service(tmp_path, {
+        "a": "http://127.0.0.1:9301", "b": "http://127.0.0.1:9302",
+    })
+    frame = make_frame(tmp_path / "frame.png")
+    job, _created = service.submit({"prompt": "moving", "first_frame": str(frame), "account": "a"})
+    service.store.update(job["id"], status="in_progress")
+    service._running = True
+    woken = []
+    monkeypatch.setattr(service, "_wake_account", woken.append)
+
+    result = service.refresh_all_accounts()
+
+    assert woken == ["b"]
+    assert result["scheduled_accounts"] == ["b"]
+    assert result["skipped_accounts"] == ["a"]
+    refreshing = service.account_snapshot("b")
+    assert refreshing["health"] == "refreshing"
+    assert refreshing["refresh_pending"] is True
+    service.stop()
+
+
+def test_submit_turns_all_expired_accounts_into_a_relogin_action(tmp_path):
+    service = make_service(tmp_path, {
+        "a": "http://127.0.0.1:9301", "b": "http://127.0.0.1:9302",
+    })
+    frame = make_frame(tmp_path / "frame.png")
+    for account in ("a", "b"):
+        service._record_account_failure(
+            account, provider.ModelScopeAPIError("/api/v1/users/login/info", 401),
+        )
+
+    with pytest.raises(ServiceError) as raised:
+        service.submit({
+            "prompt": "moving", "first_frame": str(frame), "routing": "balanced",
+        })
+
+    assert raised.value.status == 409
+    assert raised.value.code == "no_available_account"
+    assert "2 个账号的 ModelScope 会话均已过期" in str(raised.value)
+    assert "重新登录此账号" in str(raised.value)
+    service.stop()
+
+
+def test_balanced_submit_skips_known_expired_accounts_for_unverified_ones(tmp_path):
+    service = make_service(tmp_path, {
+        "expired": "http://127.0.0.1:9301", "fresh": "http://127.0.0.1:9302",
+    })
+    frame = make_frame(tmp_path / "frame.png")
+    service._record_account_failure(
+        "expired", provider.ModelScopeAPIError("/api/v1/users/login/info", 401),
+    )
+
+    job, created = service.submit({
+        "prompt": "moving", "first_frame": str(frame), "routing": "balanced",
+    })
+
+    assert created is True
+    assert job["account"] == "fresh"
+    service.stop()
+
+
 def test_refresh_account_forces_an_already_running_worker_to_refresh(tmp_path, monkeypatch):
     from unittest.mock import Mock
     import magpie_videogen.service as module
@@ -561,6 +672,9 @@ def test_account_refresh_endpoint_requires_auth_and_rejects_browser_origin(tmp_p
     service.refresh_account = lambda account: {
         "id": account, "status": "connected", "balance": 12, "stale": False,
     }
+    service.refresh_all_accounts = lambda: {
+        "accounts": [], "summary": {"total": 0}, "scheduled_accounts": [], "skipped_accounts": [],
+    }
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service, "test-token"))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -571,6 +685,12 @@ def test_account_refresh_endpoint_requires_auth_and_rejects_browser_origin(tmp_p
         assert requests.post(url, timeout=3).status_code == 401
         assert requests.post(
             url, headers={**headers, "Origin": "https://example.invalid"}, timeout=3,
+        ).status_code == 403
+        bulk_url = f"http://127.0.0.1:{server.server_port}/v1/accounts/refresh-all"
+        assert requests.post(bulk_url, headers=headers, timeout=3).json()["scheduled_accounts"] == []
+        assert requests.post(bulk_url, timeout=3).status_code == 401
+        assert requests.post(
+            bulk_url, headers={**headers, "Origin": "https://example.invalid"}, timeout=3,
         ).status_code == 403
     finally:
         server.shutdown()

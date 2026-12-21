@@ -125,7 +125,7 @@ test("one plugin export and independent account labels and magicube wallets", as
   const config = {}
   await plugin.config(config)
   assert.deepEqual(config.provider["modelscope-wan"].models, {})
-  assert.equal(plugin.auth.methods.length, 1)
+  assert.equal(plugin.auth.methods.length, 2)
   assert.match(plugin.auth.icon, /^data:image\/png;base64,/)
   for (let i = 0; i < profiles.length; i++) {
     process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = profiles[i].id
@@ -144,15 +144,20 @@ test("one plugin export and independent account labels and magicube wallets", as
   assert.equal((await (await plugin.auth.methods[0].authorize()).callback()).type, "success")
   const staleUsage = await plugin.auth.usage(async () => ({ key: "a" }))
   assert.equal(staleUsage.windows[0].balance, 45)
-  assert.match(staleUsage.windows[0].display, /缓存/)
+  profiles[0].checked_at = 1797779279
+  const timestampedUsage = await plugin.auth.usage(async () => ({ key: "a" }))
+  assert.match(timestampedUsage.windows[0].display, /缓存 · \d{2}-\d{2} \d{2}:\d{2}/)
+  assert.equal(timestampedUsage.windows[0].stale, true)
   profiles[1].balance = null
   const unknown = await plugin.auth.usage(async () => ({ key: "b" }))
   assert.deepEqual(unknown.windows, [])
   assert.ok(unknown.error)
 })
 
-test("account connection and usage explain rejected browser sessions", async t => {
+test("account connection and usage expose expired health and a relogin action", async t => {
   const profile = { id: "a", label: "Alice", status: "unavailable", balance: null, stale: false,
+    health: "expired", needs_relogin: true, error_code: "session_expired",
+    hint: "会话已过期，请重新登录这个账号",
     session_error: "ModelScope rejected this browser session (HTTP 401). Sign in again." }
   const { plugin, options } = await fixture(t, (req, res) => {
     if (req.url === "/v1/accounts") return res.end(JSON.stringify({ accounts: [profile] }))
@@ -162,12 +167,42 @@ test("account connection and usage explain rejected browser sessions", async t =
   t.after(() => { delete process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT })
   const connect = await (await plugin.auth.methods[0].authorize()).callback()
   assert.equal(connect.type, "failed")
-  assert.match(connect.error, /HTTP 401/)
+  assert.equal(connect.error, profile.hint)
   const usage = await plugin.auth.usage(async () => ({ key: "a" }))
   assert.equal(usage.user, "Alice · a")
   assert.equal(usage.signIn, "expired")
-  assert.match(usage.error, /HTTP 401/)
+  assert.equal(usage.health, "expired")
+  assert.equal(usage.error, profile.hint)
   assert.deepEqual(usage.windows, [])
+  assert.deepEqual(usage.actions, [{ label: "重新登录此账号", kind: "authorize", account: "a" }])
+})
+
+test("relogin targets the selected saved account", async t => {
+  const id = "d".repeat(48)
+  let submitted
+  const { plugin } = await fixture(t, async (req, res) => {
+    if (req.method === "POST" && req.url === "/v1/logins") {
+      let body = ""
+      for await (const chunk of req) body += chunk
+      submitted = JSON.parse(body)
+      return res.end(JSON.stringify({ id, account: "account-2" }))
+    }
+    if (req.url === `/v1/logins/${id}`) {
+      return res.end(JSON.stringify({ id, account: "account-2", state: "completed" }))
+    }
+    if (req.url === "/v1/accounts/account-2") {
+      return res.end(JSON.stringify({
+        id: "account-2", label: "Bob", status: "connected", health: "ok", stale: false,
+      }))
+    }
+    res.end("{}")
+  }, { testAccounts: true })
+  const method = plugin.auth.methods.find(item => item.label === "重新登录已有账号")
+  await assert.rejects(method.authorize({}), /账号行/)
+  const result = await (await method.authorize({ account: "account-2" })).callback()
+  assert.deepEqual(submitted, { account: "account-2" })
+  assert.equal(result.type, "success")
+  assert.equal(result.key, "account-2")
 })
 
 test("on-demand account refresh uses the refresh route", async t => {
@@ -200,12 +235,13 @@ test("native Magpie login only saves the matching verified account after callbac
     res.end("{}")
   }, { testAccounts: true })
   const method = plugin.auth.methods[0]
-  assert.equal(plugin.auth.methods.length, 1)
+  assert.equal(plugin.auth.methods.length, 2)
   assert.equal(method.label, "登录新账号")
+  assert.equal(plugin.auth.methods[1].label, "重新登录已有账号")
   assert.equal(method.prompts, undefined)
   assert.equal(method.ask, undefined)
   assert.equal(method.type, "oauth")
-  const flow = await method.authorize({ account: "ignored-old-input" })
+  const flow = await method.authorize()
   assert.equal(flow.method, "auto")
   assert.equal(flow.url, "")
   assert.equal(flow.key, undefined)
@@ -440,6 +476,34 @@ test("Magpie balance switch and standalone options expose the effective routing"
   assert.equal(config.preferred_account, "account-2")
   const standalone = await fixture(t, (_req, res) => res.end('{"roots":[]}'), { routing: "preferred" })
   assert.equal((await standalone.tools.videogen_get_config.execute()).routing, "preferred")
+})
+
+test("configuration summarizes account health and preflights stale rows", async t => {
+  let bulkRefreshes = 0
+  const before = [
+    { id: "a", label: "A", status: "connecting", health: "unverified", stale: true, enabled: true },
+    { id: "b", label: "B", status: "unavailable", health: "expired", stale: false, enabled: true,
+      needs_relogin: true, hint: "会话已过期，请重新登录这个账号" },
+  ]
+  const after = [
+    { id: "a", label: "A", status: "connected", health: "ok", balance: 12, stale: false, enabled: true },
+    before[1],
+  ]
+  const { tools } = await fixture(t, async (req, res) => {
+    if (req.url === "/v1/media/roots") return res.end('{"roots":[]}')
+    if (req.url === "/v1/accounts") return res.end(JSON.stringify({ accounts: bulkRefreshes ? after : before }))
+    if (req.method === "POST" && req.url === "/v1/accounts/refresh-all") {
+      bulkRefreshes++
+      return res.end(JSON.stringify({ accounts: after }))
+    }
+    res.end("{}")
+  }, { testAccounts: true })
+  const config = await tools.videogen_get_config.execute()
+  assert.equal(bulkRefreshes, 1)
+  assert.equal(config.summary.total, 2)
+  assert.equal(config.summary.ok, 1)
+  assert.equal(config.summary.expired, 1)
+  assert.equal(config.accounts[0].health, "ok")
 })
 
 

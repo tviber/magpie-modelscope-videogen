@@ -52,10 +52,15 @@ magpie-videogen-service init [--media-dir PATH]
 
 浏览器闲置关闭后，账号快照仍保留最后一次已验证的标签与魔粒余额，并以 `stale=true` 标记缓存年龄，不会因为超过 120 秒就要求重新登录。需要立即校验登录与余额时，调用 `videogen_refresh_account`（或 `POST /v1/accounts/{account}/refresh`）按需拉起该账号的浏览器。
 
+`GET /v1/accounts` 会为每个账号返回 `health`（`ok` / `refreshing` / `expired` / `blocked` / `error` / `disabled` / `unverified`）、`needs_relogin`、`error_code`、中文 `hint`、`unavailable_since` 与 `last_ok_at`，并附带 `summary` 汇总。`expired` 和 `blocked` 会引导客户端为原账号重新登录；`error` 表示浏览器、网络或余额暂不可用，稍后可重试。旧 `status` 字段保持原枚举不变。
+
+`POST /v1/accounts/refresh-all` 会并发唤醒所有空闲且启用的账号逐行回填状态，正在上传、提交、生成、下载或等待核对的账号会被跳过。Magpie 插件在账号页轮询未校验账号，以及调用 `videogen_get_config` 时，会自动触发这项批量预检。
+
 `browser-accounts.json` 使用带 `enabled` 字段的 v2 注册表格式；旧版扁平映射仍可读取，其中不在当前启动配置里的历史条目视为未启用，历史 Profile 不再参与自动启动。显式的 `enabled: false` 会覆盖启动配置默认值并在重启后保留。启动配置中的账号需先从环境配置移除，才能淘汰注册表条目。原生客户端可管理账号生命周期：
 
 ```http
 POST /v1/accounts/{account}/refresh
+POST /v1/accounts/refresh-all
 PATCH /v1/accounts/{account}       {"enabled": false}
 DELETE /v1/accounts/{account}      # 淘汰注册表条目，默认保留 Profile
 DELETE /v1/accounts/{account}?delete_profile=1
@@ -78,7 +83,7 @@ DELETE /v1/accounts/{account}?delete_profile=1
 | `videogen_reconcile_job` | 处理 `unknown_submission` 异常任务（关联已有远端任务 ID，或确认无远端任务后重排） |
 | `videogen_get_models` | 列出全部支持模型、输入模式与校验边界 |
 | `videogen_search_models` | 检索适配某基础模型的官方 Checkpoint / LoRA / VAE 版本与触发词 |
-| `videogen_get_config` | 查看允许输入目录、账号连接状态、魔粒余额与默认生成参数 |
+| `videogen_get_config` | 查看允许输入目录、账号健康汇总、魔粒余额与默认生成参数，并预检过期账号 |
 | `videogen_refresh_account` | 按需刷新单个账号的登录与魔粒余额；浏览器只在这次刷新时短暂启动 |
 | `videogen_prepare_frames` | 预先校验输入帧路径，并在显式允许时暂存到允许目录 |
 | `videogen_diagnose` | 检查插件/服务协议兼容性、后台 Worker、账号会话与受影响任务 |

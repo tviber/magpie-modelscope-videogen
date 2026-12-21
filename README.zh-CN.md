@@ -73,7 +73,7 @@ magpie plugin add /你的本地路径/magpie-modelscope-videogen
 2. 完成魔搭的短信和拖动验证码；
 3. 验证成功后窗口自动关闭，账号状态与可用魔粒余额会直接显示在 Magpie 中。
 
-如果有多账号，可以重复点击 **登录新账号** 添加，默认开启 **VideoGen 均衡负载**（优先用剩余魔粒最多、队列最短的账号）。
+如果有多账号，可以重复点击 **登录新账号** 添加，默认开启 **VideoGen 均衡负载**（优先用剩余魔粒最多、队列最短的账号）。某个已保存账号显示**会话已过期**时，直接点击该账号行的 **重新登录此账号**，只需完成登录验证，不会新建或移动账号。
 
 ## 在对话里怎么用
 
@@ -91,7 +91,7 @@ magpie plugin add /你的本地路径/magpie-modelscope-videogen
 | --- | --- |
 | 提示找不到浏览器 | 运行 `magpie-videogen-service doctor` 查看探测结果，确认已安装 Google Chrome 或 Chromium |
 | 图片提示不在允许目录 | 服务端只读取 `VIDEOGEN_MEDIA_ROOTS` 内的文件；把图片放进该目录，或在调用时允许 `copy_to_media_root=true` |
-| 账号显示过期或余额不可用 | 在 Magpie 中重新点 **登录新账号** 刷新会话，或用 `videogen_diagnose` 检查服务与插件版本是否一致 |
+| 账号显示过期或余额不可用 | 过期账号直接点 **重新登录此账号**；余额暂时不可用时点 **重试** 或运行 `videogen_diagnose` 检查服务状态 |
 | 端口冲突或服务未启动 | 检查 `127.0.0.1:8765` 是否被占用；可用 `VIDEOGEN_SERVICE_PORT` 换端口，并让插件 `serverUrl` 指向同一地址 |
 | 升级后看不到旧账号 | 插件内部 provider ID 固定为 `modelscope-wan`，升级包名不会丢账号；若更换了数据目录请参考进阶文档迁移 |
 

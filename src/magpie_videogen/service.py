@@ -67,6 +67,55 @@ from .validation import (
 
 REGISTRY_VERSION = 2
 _PROCESS_SCAN_POPEN = subprocess.Popen
+_ACCOUNT_RELOGIN_CODES = {
+    "account_identity_mismatch",
+    "account_binding_required",
+    "duplicate_account_identity",
+}
+_ACCOUNT_EXPIRED_PATTERN = re.compile(
+    r"(?:HTTP\s*(?:401|403)\b|rejected|session.*(?:expired|invalid|missing|required)|"
+    r"no usable.*session|not signed in|login required|会话.*(?:过期|失效))",
+    re.I,
+)
+_ACCOUNT_HEALTH_HINTS = {
+    "expired": "会话已过期，请重新登录这个账号",
+    "blocked": "浏览器身份与账号绑定不一致，请重新登录原 ModelScope 账号",
+    "disabled": "此账号已停用",
+    "unverified": "尚未校验登录状态，请立即校验",
+    "refreshing": "正在校验登录状态",
+    "browser": "浏览器启动失败，稍后会自动重试",
+    "balance": "魔粒余额暂不可用，稍后会自动重试",
+    "network": "网络连接失败，稍后会自动重试",
+    "error": "暂时不可用，稍后会自动重试",
+}
+
+
+def _session_needs_relogin(text):
+    return bool(_ACCOUNT_EXPIRED_PATTERN.search(str(text or "")))
+
+
+def _failure_health(exc):
+    code = getattr(exc, "code", None)
+    text = str(exc)
+    if code in _ACCOUNT_RELOGIN_CODES:
+        return "blocked", "identity_mismatch", _ACCOUNT_HEALTH_HINTS["blocked"]
+    if (
+        _session_needs_relogin(text)
+        or (
+            isinstance(exc, ms_provider.ModelScopeAPIError)
+            and getattr(exc, "status", None) in (401, 403)
+        )
+    ):
+        return "expired", "session_expired", _ACCOUNT_HEALTH_HINTS["expired"]
+    if code in ("browser_launch_failed", "browser_not_found", "browser_limit_reached") or re.search(
+        r"browser|chromium|playwright", text, re.I,
+    ):
+        return "error", "browser_launch_failed", _ACCOUNT_HEALTH_HINTS["browser"]
+    if re.search(r"network|timed? out|timeout|connection|connect|网络", text, re.I):
+        return "error", "network", _ACCOUNT_HEALTH_HINTS["network"]
+    if re.search(r"balance|余额", text, re.I):
+        return "error", "balance_unavailable", _ACCOUNT_HEALTH_HINTS["balance"]
+    return "error", str(code or "account_error"), _ACCOUNT_HEALTH_HINTS["error"]
 
 
 def _setting(value, name, default, cast, minimum=None):
@@ -190,6 +239,7 @@ class VideoGenService:
         self._account_stop_events = {account: threading.Event() for account in self.accounts}
         self._account_wakeups = {account: threading.Event() for account in self.accounts}
         self._account_refresh_requests = set()
+        self._account_refreshing = set()
         self._worker_threads = {}
         self._worker_heartbeats = {}
         self._last_busy_at = {account: time.monotonic() for account in self.accounts}
@@ -228,6 +278,7 @@ class VideoGenService:
                 "status": "connecting" if account in self._enabled_accounts else "disabled",
                 "checked_at": None, "enabled": account in self._enabled_accounts,
                 "unit": "魔粒", "balance_error": None, "session_error": None,
+                "last_ok_at": None, "error_code": None, "session_expires_at": None,
             }
             for account in self.accounts
         }
@@ -305,19 +356,149 @@ class VideoGenService:
             raise ServiceError(f"model must be one of: {choices}")
         return model if model in MODEL_IDS else next(k for k, v in MODEL_IDS.items() if v == model)
 
+    @staticmethod
+    def account_summary(records):
+        summary = {
+            "total": len(records), "ok": 0, "expired": 0, "blocked": 0,
+            "error": 0, "unverified": 0, "disabled": 0,
+        }
+        for record in records:
+            health = record.get("health")
+            if health in summary and health != "total":
+                summary[health] += 1
+        return summary
+
+    def _account_health(self, profile, *, refreshing=False, pending=False):
+        status = profile.get("status") or "unavailable"
+        internal_code = profile.get("error_code")
+        enabled = profile.get("enabled", status != "disabled")
+        checked_at = profile.get("checked_at")
+        if pending:
+            if refreshing:
+                return "refreshing", None, _ACCOUNT_HEALTH_HINTS["refreshing"]
+            return "unverified", None, _ACCOUNT_HEALTH_HINTS["unverified"]
+        if status == "disabled" or not enabled:
+            return "disabled", "account_disabled", _ACCOUNT_HEALTH_HINTS["disabled"]
+        if refreshing:
+            return "refreshing", None, _ACCOUNT_HEALTH_HINTS["refreshing"]
+        combined_error = " ".join(
+            value for value in (profile.get("session_error"), profile.get("balance_error"))
+            if isinstance(value, str) and value
+        )
+        if (
+            status == "blocked"
+            or internal_code in _ACCOUNT_RELOGIN_CODES
+            or internal_code == "identity_mismatch"
+        ):
+            return "blocked", "identity_mismatch", _ACCOUNT_HEALTH_HINTS["blocked"]
+        if internal_code == "session_expired" or _session_needs_relogin(combined_error):
+            return "expired", "session_expired", _ACCOUNT_HEALTH_HINTS["expired"]
+        if checked_at is None:
+            return "unverified", None, _ACCOUNT_HEALTH_HINTS["unverified"]
+        if status == "connected":
+            balance_error = profile.get("balance_error")
+            if balance_error:
+                return "error", "balance_unavailable", _ACCOUNT_HEALTH_HINTS["balance"]
+            return "ok", None, None
+        if status == "connecting":
+            return "unverified", None, _ACCOUNT_HEALTH_HINTS["unverified"]
+        failure_code = internal_code or "account_error"
+        if failure_code == "browser_launch_failed":
+            hint = _ACCOUNT_HEALTH_HINTS["browser"]
+        elif failure_code == "network":
+            hint = _ACCOUNT_HEALTH_HINTS["network"]
+        elif failure_code == "balance_unavailable":
+            hint = _ACCOUNT_HEALTH_HINTS["balance"]
+        else:
+            hint = _ACCOUNT_HEALTH_HINTS["error"]
+        return "error", failure_code, hint
+
     def account_snapshot(self, account=None):
+        with self._accounts_lock:
+            refreshing = set(self._account_refreshing)
+            pending = set(self._pending_accounts)
         with self._profile_lock:
             records = [dict(value) for value in self.account_profiles.values()]
         now = time.time()
         for value in records:
-            value["stale"] = value["checked_at"] is None or now - value["checked_at"] > 120
-            value["balance_cached"] = value["stale"] and value["balance"] is not None
+            health, error_code, hint = self._account_health(
+                value,
+                refreshing=value["id"] in refreshing,
+                pending=value["id"] in pending,
+            )
+            last_ok_at = value.get("last_ok_at")
+            if last_ok_at is None and value.get("status") == "connected":
+                last_ok_at = value.get("checked_at")
+            unavailable_since = self._account_unavailable_since.get(value["id"])
+            value.update({
+                "stale": value["checked_at"] is None or now - value["checked_at"] > 120,
+                "health": health,
+                "needs_relogin": health in ("expired", "blocked"),
+                "error_code": error_code,
+                "hint": hint,
+                "unavailable_since": unavailable_since if health in ("expired", "blocked", "error") else None,
+                "last_ok_at": last_ok_at,
+                "session_expires_at": value.get("session_expires_at"),
+            })
+            if health == "refreshing":
+                value["refresh_pending"] = True
+            else:
+                value.pop("refresh_pending", None)
+            value["balance_cached"] = (
+                value["balance"] is not None and (value["stale"] or health != "ok")
+            )
         if account is None:
             return records
         result = next((value for value in records if value["id"] == account), None)
         if result is None:
             raise ServiceError("Account not found.", 404, "not_found_error")
         return result
+
+    def account_overview(self):
+        accounts = self.account_snapshot()
+        return {"accounts": accounts, "summary": self.account_summary(accounts)}
+
+    def refresh_all_accounts(self):
+        """Wake every idle enabled account without serializing browser launches."""
+        accounts = self.account_snapshot()
+        running_states = (
+            "uploading", "submitting", "in_progress", "download_pending", "unknown_submission",
+        )
+        with self.store._connect() as db:
+            active = {
+                row["account"] for row in db.execute(
+                    "SELECT DISTINCT account FROM jobs WHERE status IN (%s)"
+                    % ",".join("?" for _ in running_states),
+                    running_states,
+                ).fetchall()
+            }
+        scheduled, skipped = [], []
+        for item in accounts:
+            account = item["id"]
+            if item["health"] == "disabled" or item.get("enabled") is False:
+                skipped.append(account)
+            elif item["health"] == "refreshing":
+                skipped.append(account)
+            elif account in self._pending_accounts or self.logins.is_active(account):
+                skipped.append(account)
+            elif account in active:
+                skipped.append(account)
+            else:
+                scheduled.append(account)
+        with self._accounts_lock:
+            if not self._running or self.stop_event.is_set():
+                scheduled = []
+            else:
+                for account in scheduled:
+                    self._account_refresh_requests.add(account)
+                    self._account_refreshing.add(account)
+        for account in scheduled:
+            self._wake_account(account)
+        return {
+            **self.account_overview(),
+            "scheduled_accounts": scheduled,
+            "skipped_accounts": skipped,
+        }
 
     def refresh_account(self, account):
         """Refresh one account on demand while retaining its last-known state."""
@@ -330,11 +511,16 @@ class VideoGenService:
             if not self._running or self.stop_event.is_set():
                 return self.account_snapshot(account)
             self._account_refresh_requests.add(account)
+            self._account_refreshing.add(account)
         self._wake_account(account)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and not self.stop_event.is_set():
             snapshot = self.account_snapshot(account)
             if (snapshot.get("checked_at") or 0) > previous:
+                with self._accounts_lock:
+                    self._account_refresh_requests.discard(account)
+                    self._account_refreshing.discard(account)
+                snapshot = self.account_snapshot(account)
                 return snapshot
             self.stop_event.wait(0.1)
         snapshot = self.account_snapshot(account)
@@ -342,6 +528,18 @@ class VideoGenService:
         return snapshot
 
     def _refresh_account(self, ms, account):
+        with self._accounts_lock:
+            self._account_refreshing.add(account)
+        try:
+            return self._refresh_account_verified(ms, account)
+        except Exception as exc:
+            self._record_account_failure(account, exc)
+            raise
+        finally:
+            with self._accounts_lock:
+                self._account_refreshing.discard(account)
+
+    def _refresh_account_verified(self, ms, account):
         # Never publish a name/balance before verifying the bound browser identity.
         self.store.verify_identity(account, ms.identity())
         label = ms.profile()
@@ -361,12 +559,44 @@ class VideoGenService:
                 else "魔粒余额暂不可用；稍后自动重试"
             )
         self.store.verify_identity(account, ms.identity())
+        now = time.time()
         with self._profile_lock:
-            self._account_unavailable_since.pop(account, None)
+            if balance_error:
+                self._account_unavailable_since.setdefault(account, now)
+            else:
+                self._account_unavailable_since.pop(account, None)
+            previous = self.account_profiles.get(account) or {}
             self.account_profiles[account] = {
                 "id": account, "label": label, "balance": balance, "unit": "魔粒",
-                "status": "connected", "checked_at": time.time(), "balance_error": balance_error,
+                "status": "connected", "checked_at": now, "balance_error": balance_error,
                 "session_error": None, "enabled": account in self._enabled_accounts,
+                "last_ok_at": now, "error_code": None,
+                "session_expires_at": previous.get("session_expires_at"),
+            }
+
+    def _record_account_failure(self, account, exc):
+        health, error_code, _hint = _failure_health(exc)
+        with self._accounts_lock:
+            self._account_refreshing.discard(account)
+        with self._profile_lock:
+            profile = self.account_profiles.get(account) or {}
+            self._account_unavailable_since.setdefault(account, time.time())
+            detail = str(exc) if isinstance(exc, RuntimeError) and "ModelScope" in str(exc) else None
+            if isinstance(exc, ServiceError) and exc.code in _ACCOUNT_RELOGIN_CODES:
+                detail = f"{account} 的浏览器登录身份与原绑定不一致，请重新登录此账号的原 ModelScope 身份。"
+            self.account_profiles[account] = {
+                "id": account,
+                "label": profile.get("label") or account,
+                "balance": None, "unit": "魔粒",
+                "status": "blocked" if health == "blocked" else "unavailable",
+                "checked_at": time.time(), "balance_error": None,
+                "enabled": account in self._enabled_accounts,
+                "session_error": detail or "请检查浏览器登录、本机服务和账号绑定",
+                "last_ok_at": profile.get("last_ok_at") or (
+                    profile.get("checked_at") if profile.get("status") == "connected" else None
+                ),
+                "error_code": error_code,
+                "session_expires_at": profile.get("session_expires_at"),
             }
 
     def validate_frames(self, body):
@@ -450,6 +680,41 @@ class VideoGenService:
             if self._account_profile_fresh(account):
                 return
             self.stop_event.wait(0.1)
+
+    def _account_unavailable_error(self, accounts, code, profiles=None):
+        if isinstance(profiles, dict) and profiles and all(
+            "health" in record for record in profiles.values()
+        ):
+            by_id = profiles
+        elif isinstance(profiles, list) and profiles and all("health" in record for record in profiles):
+            by_id = {record["id"]: record for record in profiles}
+        else:
+            by_id = {record["id"]: record for record in self.account_snapshot()}
+        records = [by_id[account] for account in accounts if account in by_id]
+        relogin = [record for record in records if record.get("needs_relogin")]
+        guidance = "请到 Magpie → Providers → ModelScope VideoGen 点「重新登录此账号」。"
+        all_need_relogin = bool(accounts) and len(relogin) == len(accounts)
+        if code == "no_available_account" and not all_need_relogin:
+            message = "没有余额有效且已登录的账号，请刷新余额或重新登录。"
+        elif relogin:
+            if len(accounts) == 1:
+                message = relogin[0].get("hint") or "此账号需要重新登录"
+            elif all_need_relogin and all(
+                record.get("health") == "expired" for record in relogin
+            ):
+                message = f"{len(accounts)} 个账号的 ModelScope 会话均已过期"
+            elif all_need_relogin:
+                message = f"{len(accounts)} 个账号均需要重新登录 ModelScope"
+            else:
+                message = relogin[0].get("hint") or "账号需要重新登录"
+            message = f"{message}。{guidance}"
+        else:
+            message = {
+                "preferred_account_unavailable": "首选账号当前不可用，请更换首选账号或使用均衡模式。",
+                "no_available_account": "没有余额有效且已登录的账号，请刷新余额或重新登录。",
+                "account_unavailable": "账号当前不可用，请稍后重试或重新登录。",
+            }.get(code, "账号当前不可用，请稍后自动重试或手动刷新。")
+        return ServiceError(message, 409, code)
 
     def _connect_account(self, playwright, account):
         managed = account not in self._startup_accounts
@@ -616,14 +881,36 @@ class VideoGenService:
             if requested_account in self._pending_accounts or self.logins.is_active(requested_account):
                 shutil.rmtree(job_dir, ignore_errors=True)
                 raise ServiceError("账号正在登录，请完成登录后再提交任务。", 409, "account_login_pending")
+            requested_profile = self.account_snapshot(requested_account)
+            if requested_profile.get("needs_relogin"):
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise self._account_unavailable_error(
+                    [requested_account], "account_unavailable", [requested_profile],
+                )
             routing_accounts = [requested_account]
-        elif not eligible:
-            shutil.rmtree(job_dir, ignore_errors=True)
-            raise ServiceError(
-                "没有启用的账号，请先登录账号或启用已有账号。",
-                409, "no_enabled_account",
-            )
         else:
+            eligible_profiles = {
+                record["id"]: record for record in self.account_snapshot()
+            }
+            known_relogin = [
+                account for account in eligible
+                if (eligible_profiles.get(account) or {}).get("needs_relogin")
+            ]
+            eligible = [account for account in eligible if account not in known_relogin]
+            if not eligible:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                if known_relogin:
+                    if routing == "preferred" and preferred_account is not None:
+                        raise self._account_unavailable_error(
+                            [preferred_account], "preferred_account_unavailable",
+                        )
+                    raise self._account_unavailable_error(
+                        known_relogin, "no_available_account",
+                    )
+                raise ServiceError(
+                    "没有启用的账号，请先登录账号或启用已有账号。",
+                    409, "no_enabled_account",
+                )
             routing_accounts = eligible
         counts = self.store.active_counts(routing_accounts)
         if requested_account:
@@ -648,14 +935,28 @@ class VideoGenService:
                 if refreshed:
                     available, profiles = self._fresh_available_accounts(routing_accounts)
             known_balance = self._known_balances(routing_accounts)
+            current_profiles = {
+                record["id"]: record for record in self.account_snapshot()
+            }
+            if not available and all(
+                (current_profiles.get(account) or {}).get("needs_relogin")
+                for account in routing_accounts
+            ):
+                shutil.rmtree(job_dir, ignore_errors=True)
+                if routing == "preferred" and preferred_account is not None:
+                    raise self._account_unavailable_error(
+                        [preferred_account], "preferred_account_unavailable", current_profiles,
+                    )
+                raise self._account_unavailable_error(
+                    routing_accounts, "no_available_account", current_profiles,
+                )
             if available:
                 if routing == "preferred":
                     account = preferred_account or available[0]
                     if account not in available:
                         shutil.rmtree(job_dir, ignore_errors=True)
-                        raise ServiceError(
-                            "首选账号当前不可用，请更换首选账号或使用均衡模式。",
-                            409, "preferred_account_unavailable",
+                        raise self._account_unavailable_error(
+                            [account], "preferred_account_unavailable", profiles,
                         )
                 else:
                     # Equivalent to a max-heap top; do not invent deductions before
@@ -669,7 +970,9 @@ class VideoGenService:
                     account = preferred_account or routing_accounts[0]
                     if account not in routing_accounts:
                         shutil.rmtree(job_dir, ignore_errors=True)
-                        raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
+                        raise self._account_unavailable_error(
+                            [account], "preferred_account_unavailable", profiles,
+                        )
                 else:
                     account = min(routing_accounts, key=lambda a: (counts.get(a, 0), a))
             elif refreshed:
@@ -688,7 +991,9 @@ class VideoGenService:
                         account = preferred_account or stale_positive[0]
                         if account not in stale_positive:
                             shutil.rmtree(job_dir, ignore_errors=True)
-                            raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
+                            raise self._account_unavailable_error(
+                                [account], "preferred_account_unavailable", profiles,
+                            )
                     else:
                         account = max(
                             stale_positive,
@@ -696,13 +1001,19 @@ class VideoGenService:
                         )
                 else:
                     shutil.rmtree(job_dir, ignore_errors=True)
-                    raise ServiceError("没有余额有效且已登录的账号，请刷新余额或重新登录。", 409, "no_available_account")
+                    raise self._account_unavailable_error(
+                        routing_accounts, "no_available_account", profiles,
+                    )
             else:
                 if routing == "preferred" and preferred_account is not None:
                     shutil.rmtree(job_dir, ignore_errors=True)
-                    raise ServiceError("首选账号当前不可用，请更换首选账号或使用均衡模式。", 409, "preferred_account_unavailable")
+                    raise self._account_unavailable_error(
+                        [preferred_account], "preferred_account_unavailable", profiles,
+                    )
                 shutil.rmtree(job_dir, ignore_errors=True)
-                raise ServiceError("没有余额有效且已登录的账号，请刷新余额或重新登录。", 409, "no_available_account")
+                raise self._account_unavailable_error(
+                    routing_accounts, "no_available_account", profiles,
+                )
         input_metadata = {}
         for role, path, w, h in (
             ("first_frame", first_path, source_w if first_path else None, source_h if first_path else None),
@@ -833,8 +1144,16 @@ class VideoGenService:
         result["connection"] = {
             "status": connection,
             "stale": profile["stale"] if profile else True,
-            "error": profile.get("session_error") if profile else "账号未配置",
-            "unavailable_since": self._account_unavailable_since.get(job["account"]),
+            "health": profile.get("health") if profile else "unverified",
+            "error_code": profile.get("error_code") if profile else "account_not_configured",
+            "error": (
+                profile.get("hint") or profile.get("session_error")
+                if profile else "账号未配置"
+            ),
+            "unavailable_since": (
+                profile.get("unavailable_since") if profile
+                else self._account_unavailable_since.get(job["account"])
+            ),
         }
         holds_queue = not terminal and (
             (next_job and next_job["id"] == job["id"]) or internal_status == "unknown_submission"
@@ -961,7 +1280,9 @@ class VideoGenService:
                         raise ServiceError("account must be a configured account ID")
                     p = self.account_snapshot(target)
                     if target in self._pending_accounts or self.logins.is_active(target) or p["status"] != "connected":
-                        raise ServiceError("目标账号当前不可用。", 409, "account_unavailable")
+                        raise self._account_unavailable_error(
+                            [target], "account_unavailable", [p],
+                        )
                     self.store.update(job_id, account=target, error=None)
                     self._wake_account(target)
                 else:
@@ -984,7 +1305,10 @@ class VideoGenService:
                 "SELECT id,account,status FROM jobs WHERE status IN "
                 "('queued','paused','unknown_submission','in_progress','download_pending','submitting','uploading')"
             ).fetchall()
-        unhealthy = {a["id"] for a in accounts if a["status"] != "connected" or a["stale"]}
+        unhealthy = {
+            account["id"] for account in accounts
+            if account.get("health") not in ("ok", "refreshing") or account.get("stale")
+        }
         return {
             "service_version": __version__,
             "protocol_version": PROTOCOL_VERSION,
@@ -1808,6 +2132,7 @@ class VideoGenService:
                     "status": "connecting", "checked_at": None, "balance_error": None,
                     "enabled": False,
                     "session_error": "请在登录页面中完成 ModelScope 登录。",
+                    "last_ok_at": None, "error_code": None, "session_expires_at": None,
                 }
             try:
                 self._ensure_managed_browser(account, headless=headless)
@@ -1827,6 +2152,8 @@ class VideoGenService:
                 if profile is not None:
                     profile["enabled"] = True
                     profile["session_error"] = None
+                    profile["error_code"] = None
+                self._account_unavailable_since.pop(account, None)
             self._save_browser_accounts()
         self._start_account_worker(account)
 
@@ -1844,6 +2171,7 @@ class VideoGenService:
             self._account_stop_events.pop(account, None)
             self._account_wakeups.pop(account, None)
             self._account_refresh_requests.discard(account)
+            self._account_refreshing.discard(account)
             self._last_busy_at.pop(account, None)
             with self._profile_lock:
                 self.account_profiles.pop(account, None)
@@ -1869,9 +2197,12 @@ class VideoGenService:
                     if enabled and profile.get("status") == "disabled":
                         profile["status"] = "connecting"
                         profile["session_error"] = None
+                        profile["error_code"] = None
                     elif not enabled and not self._browser_work_count(account):
                         profile["status"] = "disabled"
                         profile["session_error"] = "此账号已停用，不会因历史 Profile 自动启动。"
+            if enabled:
+                self._account_unavailable_since.pop(account, None)
             self._save_browser_accounts()
             if not enabled and not self._browser_work_count(account) and not self.logins.is_active(account):
                 self._account_stop_events.get(account, threading.Event()).set()
@@ -1906,6 +2237,7 @@ class VideoGenService:
             self._account_stop_events.pop(account, None)
             self._account_wakeups.pop(account, None)
             self._account_refresh_requests.discard(account)
+            self._account_refreshing.discard(account)
             self._last_busy_at.pop(account, None)
             self._worker_heartbeats.pop(account, None)
             with self._profile_lock:
@@ -2028,21 +2360,7 @@ class VideoGenService:
                 if self._should_retire_worker(account, last_busy):
                     break
         except (Exception, SystemExit) as exc:
-            with self._profile_lock:
-                profile = self.account_profiles.get(account)
-                self._account_unavailable_since.setdefault(account, time.time())
-                detail = str(exc) if isinstance(exc, RuntimeError) and "ModelScope" in str(exc) else None
-                if isinstance(exc, ServiceError) and exc.code == "account_identity_mismatch":
-                    detail = f"{account} 的浏览器登录身份与原绑定不一致，请重新登录此账号的原 ModelScope 身份。"
-                self.account_profiles[account] = {
-                    "id": account,
-                    "label": (profile or {}).get("label") or account,
-                    "balance": None, "unit": "魔粒",
-                    "status": "blocked" if isinstance(exc, ServiceError) else "unavailable",
-                    "checked_at": time.time(), "balance_error": None,
-                    "enabled": account in self._enabled_accounts,
-                    "session_error": detail or "请检查浏览器登录、本机服务和账号绑定",
-                }
+            self._record_account_failure(account, exc)
             if isinstance(exc, ServiceError) and exc.code in (
                 "account_identity_mismatch", "account_binding_required", "duplicate_account_identity",
             ):

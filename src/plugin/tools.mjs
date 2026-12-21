@@ -19,6 +19,15 @@ export function assertLoraAccelerationSupported(model, enabled) {
   }
 }
 
+function summarizeAccounts(accounts) {
+  const summary = { total: 0, ok: 0, expired: 0, blocked: 0, error: 0, unverified: 0, disabled: 0 }
+  for (const account of accounts) {
+    summary.total++
+    if (Object.hasOwn(summary, account.health) && account.health !== "total") summary[account.health]++
+  }
+  return summary
+}
+
 function generateArgs(includeLastFrame, defaultModel, textOnly = false) {
   const fields = {
     prompt: tool.schema.string().min(1).describe("Action and visual content for this clip."),
@@ -202,15 +211,33 @@ export function createTools(options, watch, pluginVersion) {
       },
     }),
     videogen_get_config: tool({
-      description: "Show allowed input directories and each local ModelScope account's connection and magicube balance.",
+      description: "Show allowed input directories, an account health summary, and each local ModelScope account's state and magicube balance. Stale accounts are preflighted together.",
       args: {},
       async execute(_args, ctx = {}) {
-        const [media, accounts] = await Promise.all([
+        const [media, accountPayload] = await Promise.all([
           request(options, "/v1/media/roots", { signal: ctx.abort }),
           request(options, "/v1/accounts", { signal: ctx.abort }),
         ])
+        let accountsState = accountPayload
+        const accounts = Array.isArray(accountPayload.accounts) ? accountPayload.accounts : []
+        if (accounts.some(account =>
+          account.stale && account.enabled !== false && account.health !== "refreshing")) {
+          try {
+            const refreshed = await request(options, "/v1/accounts/refresh-all", {
+              method: "POST", body: "{}", signal: ctx.abort, timeoutMs: 15_000,
+            })
+            if (Array.isArray(refreshed.accounts)) accountsState = { ...accountPayload, ...refreshed }
+          } catch (error) {
+            if (ctx.abort?.aborted) throw error
+            // Keep the snapshot when talking to an older service without bulk refresh.
+          }
+        }
+        const finalAccounts = Array.isArray(accountsState.accounts) ? accountsState.accounts : []
         return {
-          ...media, ...accounts, usage_unit: "魔粒",
+          ...media,
+          ...accountsState,
+          summary: summarizeAccounts(finalAccounts),
+          usage_unit: "魔粒",
           routing: options.routing || "balanced", preferred_account: options.preferredAccount,
           generation_defaults: {
             accelerate_lora: { "minimax-h3": true, other_models: false },
