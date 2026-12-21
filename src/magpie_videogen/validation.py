@@ -16,6 +16,11 @@ from PIL import Image
 from . import provider as ms_provider
 
 DEFAULT_MODEL = "wan2.1-flf2v-14b"
+
+# BOOTSTRAP ONLY. The authoritative list of available ModelScope video models and their
+# parameters comes from the signed-in account's `defaultTemplateV2` response (see
+# model_catalog_from_template). These tables are used solely before any account has
+# connected (and by old unit tests), so the service still has something to validate against.
 MODEL_IDS = {
     "wan2.1-flf2v-14b": "WAN_VIDEO_2_1_FLF2V_14_B",
     "wan2.2-i2v-a14b": "WAN_VIDEO_2_2_I2V_A_14_B",
@@ -34,6 +39,99 @@ TEXT_MODELS = {
 }
 IMAGE_MODELS = set(MODEL_IDS) - {"wan2.2-t2v-a14b", "wan2.1-t2v-1.3b", "wan2.1-t2v-14b"}
 MODEL_ALIASES = {**MODEL_IDS, **{value: value for value in MODEL_IDS.values()}}
+
+# Old public ids whose spelling differs from the sub_label-derived alias (kept so existing
+# callers/records still resolve; they map to the server's sub_value).
+LEGACY_MODEL_ALIASES = {
+    "wan2.1-flf2v-14b": "WAN_VIDEO_2_1_FLF2V_14_B",
+    "wan2.1-i2v-14b": "WAN_VIDEO_2_1_I2V_14_B",
+    "ltx-2.3": "LTX_VIDEO_2_3",
+}
+PREDICT_TYPE_MODES = {"TXT_2_VIDEO": "t2v", "IMG_2_VIDEO": "i2v", "FLF_2_VIDEO": "flf2v"}
+# MiniMax-H3's 4-step LoRA acceleration is a ModelScope web-UI feature flag, not part of the
+# template payload; it is the only model where `videoInferenceArgs.accelerateLora` applies.
+LORA_ACCELERATION_MODELS = {"minimax-h3"}
+
+
+def _model_alias(name):
+    return re.sub(r"[\s_]+", "-", name.lower()).strip("-")
+
+
+def model_spec_from_template(entry):
+    """Turn one `defaultTemplateV2` supportSDVersionList entry into the public model spec:
+    id (alias), sub_value, supported modes, server defaults, preset sizes."""
+    sub_value = str(entry.get("sub_value") or "").strip()
+    name = str(entry.get("sub_label") or entry.get("label") or sub_value).strip()
+    alias = _model_alias(name) or _model_alias(sub_value)
+    modes = [PREDICT_TYPE_MODES[t] for t in entry.get("supportType") or [] if t in PREDICT_TYPE_MODES]
+    params = (entry.get("defaultParams") or {}).get("basicDiffusionArgs") or {}
+    defaults = {}
+    for source, target in (("width", "width"), ("height", "height"), ("totalSeconds", "seconds"),
+                           ("numInferenceSteps", "num_inference_steps"), ("guidanceScale", "guidance_scale")):
+        value = params.get(source)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            defaults[target] = value
+    sizes = []
+    for item in (entry.get("videoSizeSlider") or {}).get("large") or []:
+        if isinstance(item, dict) and item.get("width") and item.get("height"):
+            sizes.append({"width": int(item["width"]), "height": int(item["height"]),
+                          "label": str(item.get("label") or "")})
+    accelerated = alias in LORA_ACCELERATION_MODELS
+    return {
+        "id": alias, "sub_value": sub_value, "name": name, "label": str(entry.get("label") or ""),
+        "version_id": entry.get("versionId"),
+        "modes": modes,
+        "first_frame_required": "t2v" not in modes,
+        "image_to_video_supported": "i2v" in modes,
+        "text_to_video_supported": "t2v" in modes,
+        "last_frame_supported": "flf2v" in modes,
+        "acceleration_supported": accelerated, "acceleration_default": accelerated,
+        "acceleration_steps": 4 if accelerated else None,
+        "defaults": defaults, "sizes": sizes,
+        "default_negative_prompt": entry.get("negativePrompt") or None,
+    }
+
+
+def model_catalog_from_template(models):
+    """alias -> spec for every video model the signed-in ModelScope account can use
+    (`MS.models`, the `supportSDVersionList` keyed by sub_value)."""
+    catalog = {}
+    for sub_value, entry in (models or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if not entry.get("sub_value"):
+            entry = {**entry, "sub_value": sub_value}
+        spec = model_spec_from_template(entry)
+        if spec["sub_value"] and spec["modes"]:
+            catalog[spec["id"]] = spec
+    return catalog
+
+
+def bootstrap_model_catalog():
+    """Fallback alias -> spec built from the static tables; only used until the first
+    ModelScope template arrives (then the fetched catalog replaces it)."""
+    catalog = {}
+    for alias, sub_value in MODEL_IDS.items():
+        modes = []
+        if alias in TEXT_MODELS:
+            modes.append("t2v")
+        if alias in IMAGE_MODELS:
+            modes.append("i2v")
+        if alias in LAST_FRAME_MODELS:
+            modes.append("flf2v")
+        accelerated = alias in LORA_ACCELERATION_MODELS
+        catalog[alias] = {
+            "id": alias, "sub_value": sub_value, "name": alias, "label": alias, "version_id": None,
+            "modes": modes,
+            "first_frame_required": "t2v" not in modes,
+            "image_to_video_supported": "i2v" in modes,
+            "text_to_video_supported": "t2v" in modes,
+            "last_frame_supported": "flf2v" in modes,
+            "acceleration_supported": accelerated, "acceleration_default": accelerated,
+            "acceleration_steps": 4 if accelerated else None,
+            "defaults": {}, "sizes": [], "default_negative_prompt": None,
+        }
+    return catalog
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_FRAME_BYTES = 30 * 1024 * 1024

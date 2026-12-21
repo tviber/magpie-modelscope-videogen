@@ -1786,3 +1786,76 @@ def test_old_idempotency_keys_return_original_jobs_after_upgrade(tmp_path):
     with pytest.raises(ServiceError, match='different input'):
         service.submit({**body, 'add_watermark': True})
     service.stop()
+
+
+TEMPLATE_MODELS = {
+    "MINIMAX_H3": {
+        "sub_value": "MINIMAX_H3", "label": "MiniMax-H3", "sub_label": "MiniMax-H3",
+        "supportType": ["TXT_2_VIDEO", "IMG_2_VIDEO", "FLF_2_VIDEO"], "versionId": 982725,
+        "defaultParams": {"basicDiffusionArgs": {"width": 1280, "height": 768, "totalSeconds": 3, "numInferenceSteps": 20}},
+        "videoSizeSlider": {"large": [{"width": 1280, "height": 768, "label": "16 : 9"}]},
+        "negativePrompt": "",
+    },
+    "WAN_VIDEO_2_2_I2V_A_14_B": {
+        "sub_value": "WAN_VIDEO_2_2_I2V_A_14_B", "label": "Wan2.2", "sub_label": "Wan2.2-I2V-A14B",
+        "supportType": ["IMG_2_VIDEO"], "versionId": 441175,
+        "defaultParams": {"basicDiffusionArgs": {"width": 720, "height": 1280, "totalSeconds": 3,
+                                                 "numInferenceSteps": 50, "guidanceScale": 7.5}},
+        "videoSizeSlider": {"large": []},
+    },
+    "LTX_VIDEO_2_3": {
+        "sub_value": "LTX_VIDEO_2_3", "label": "LTX", "sub_label": "LTX Video 2.3",
+        "supportType": ["TXT_2_VIDEO", "IMG_2_VIDEO", "FLF_2_VIDEO"], "versionId": 701280,
+        "defaultParams": {"basicDiffusionArgs": {"width": 1280, "height": 768, "totalSeconds": 3,
+                                                 "numInferenceSteps": 50, "guidanceScale": 4}},
+        "videoSizeSlider": {"large": [{"width": 1280, "height": 768, "label": "16 : 9"}]},
+    },
+}
+
+
+def test_model_catalog_is_fetched_from_the_modelscope_template(tmp_path):
+    service = make_service(tmp_path)
+    assert service.model_catalog == {}
+    assert {m['catalog_source'] for m in service.models()['data']} == {'bootstrap'}
+    service._learn_model_catalog('account-1', TEMPLATE_MODELS)
+    rows = {m['id']: m for m in service.models()['data']}
+    assert set(rows) == {'minimax-h3', 'wan2.2-i2v-a14b', 'ltx-video-2.3'}
+    assert rows['wan2.2-i2v-a14b']['sub_value'] == 'WAN_VIDEO_2_2_I2V_A_14_B'
+    assert rows['wan2.2-i2v-a14b']['modes'] == ['i2v']
+    assert rows['wan2.2-i2v-a14b']['defaults']['guidance_scale'] == 7.5
+    assert rows['wan2.2-i2v-a14b']['defaults']['num_inference_steps'] == 50
+    assert rows['wan2.2-i2v-a14b']['version_id'] == 441175
+    assert rows['minimax-h3']['catalog_source'] == 'modelscope_defaultTemplateV2'
+    assert rows['ltx-video-2.3']['sizes'] == [{'width': 1280, 'height': 768, 'label': '16 : 9'}]
+    # The old public alias still resolves to the template-derived model.
+    assert service._normalize_model('ltx-2.3') == 'ltx-video-2.3'
+    assert service._provider_model_id('ltx-2.3') == 'LTX_VIDEO_2_3'
+    # The fetched catalog survives a restart.
+    service.stop()
+    restarted = make_service(tmp_path)
+    assert {m['id'] for m in restarted.models()['data']} == set(rows)
+    restarted.stop()
+
+
+def test_template_modes_drive_submit_validation(tmp_path):
+    service = make_service(tmp_path)
+    service._learn_model_catalog('account-1', TEMPLATE_MODELS)
+    frame = make_frame(tmp_path / 'frame.png')
+    with pytest.raises(ServiceError, match='does not support text-to-video'):
+        service.submit({'mode': 't2v', 'model': 'wan2.2-i2v-a14b', 'prompt': 'x'})
+    job, _ = service.submit({'model': 'wan2.2-i2v-a14b', 'first_frame': str(frame), 'prompt': 'x'})
+    assert job['model'] == 'wan2.2-i2v-a14b'
+    # ltX accepts a last frame, wan2.2-i2v does not (from the template's supportType)
+    with pytest.raises(ServiceError, match='does not support last_frame'):
+        service.submit({'model': 'wan2.2-i2v-a14b', 'first_frame': str(frame), 'last_frame': str(frame), 'prompt': 'x'})
+    service.stop()
+
+
+def test_minimax_h3_requests_must_use_lora_acceleration(tmp_path):
+    import json
+    service = make_service(tmp_path)
+    with pytest.raises(ServiceError, match='accelerate_lora'):
+        service.submit({'mode': 't2v', 'model': 'minimax-h3', 'prompt': 'motion', 'accelerate_lora': False})
+    job, _ = service.submit({'mode': 't2v', 'model': 'minimax-h3', 'prompt': 'motion'})
+    assert json.loads(job['generation_params'])['accelerate_lora'] is True
+    service.stop()
