@@ -184,3 +184,17 @@ def test_catalog_returns_only_usable_version_metadata():
     assert 'private' not in str(result)
     criteria = client._api.call_args.kwargs['data']['Criterion']
     assert criteria[0]['values'] == ['MINIMAX_H3']
+
+
+def test_request_sends_checkpoint_show_info_like_the_web_ui():
+    client = provider.MS.__new__(provider.MS)
+    client.default_size = None
+    client.models = {"WAN_VIDEO_2_2_I2V_A_14_B": {
+        "versionId": 441175,
+        "modelUrl": "modelscope://Wan-AI/Wan2.2-I2V-A14B-BF16?revision=master",
+        "defaultParams": {"basicDiffusionArgs": {"guidanceScale": 7.5, "numInferenceSteps": 50}},
+    }}
+    request = client.request("WAN_VIDEO_2_2_I2V_A_14_B", "first-url", None, "walk", 2,
+                             width=1280, height=720, guidance_scale=7.5, num_inference_steps=30)
+    assert request["modelArgs"]["checkpointShowInfo"] == "Wan-AI/Wan2.2-I2V-A14B-BF16"
+    assert request["modelArgs"]["checkpointModelVersionId"] == 441175
