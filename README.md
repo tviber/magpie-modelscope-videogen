@@ -67,13 +67,13 @@ magpie plugin add /path/to/your/local/magpie-modelscope-videogen
 
 ### Step 3: Sign in to your ModelScope account
 
-In Magpie settings, open **ModelScope VideoGen** and click **Log in to a new account**:
+In Magpie settings, open **ModelScope VideoGen** and click **Log in / re-login account**:
 
 1. The plugin opens a Chrome login window.
 2. Complete ModelScope's SMS and slider verification.
 3. After verification, the window closes and the account status and available magicube balance appear in Magpie.
 
-To add multiple accounts, repeat **Log in to a new account**. **Balanced VideoGen routing** is enabled by default; it prioritizes accounts with more remaining magicubes and shorter queues. When an existing account shows **Session expired**, click **Re-login this account** on that row to refresh it without creating or moving an account.
+To add multiple accounts, repeat **Log in / re-login account**. After authentication, the service automatically detects the identity: a new account is saved, while an existing account is refreshed without duplicating it or moving its jobs. **Balanced VideoGen routing** is enabled by default; it prioritizes accounts with more remaining magicubes and shorter queues. Expired accounts can also use **Re-login this account** on their row.
 
 ## Using it in chat
 

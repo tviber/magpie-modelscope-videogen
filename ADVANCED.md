@@ -54,6 +54,8 @@ magpie-videogen-service init [--media-dir PATH]
 
 `GET /v1/accounts` 会为每个账号返回 `health`（`ok` / `refreshing` / `expired` / `blocked` / `error` / `disabled` / `unverified`）、`needs_relogin`、`error_code`、中文 `hint`、`unavailable_since` 与 `last_ok_at`，并附带 `summary` 汇总。`expired` 和 `blocked` 会引导客户端为原账号重新登录；`error` 表示浏览器、网络或余额暂不可用，稍后可重试。旧 `status` 字段保持原枚举不变。
 
+插件只提供一个 **登录 / 重新登录账号** 入口。完成 ModelScope 身份验证后，服务按身份绑定自动判断：未绑定身份创建新账号；已有身份刷新原账号并保留其任务，不会把同一身份重复保存为第二个账号。
+
 `POST /v1/accounts/refresh-all` 会并发唤醒所有空闲且启用的账号逐行回填状态，正在上传、提交、生成、下载或等待核对的账号会被跳过。Magpie 插件在账号页轮询未校验账号，以及调用 `videogen_get_config` 时，会自动触发这项批量预检。
 
 `browser-accounts.json` 使用带 `enabled` 字段的 v2 注册表格式；旧版扁平映射仍可读取，其中不在当前启动配置里的历史条目视为未启用，历史 Profile 不再参与自动启动。显式的 `enabled: false` 会覆盖启动配置默认值并在重启后保留。启动配置中的账号需先从环境配置移除，才能淘汰注册表条目。原生客户端可管理账号生命周期：

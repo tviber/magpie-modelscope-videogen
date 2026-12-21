@@ -79,7 +79,7 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
     }
     const requestedAccount = typeof inputs?.account === "string" ? inputs.account.trim() : ""
     if (requestedAccount && !ACCOUNT_ID_PATTERN.test(requestedAccount)) {
-      throw new Error("请填写要重新登录的 ModelScope 账号 ID")
+      throw new Error("请填写有效的 ModelScope 账号 ID")
     }
     const task = await request(options, "/v1/logins", {
       method: "POST",
@@ -96,9 +96,7 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
       url: "",
       opened: true,
       method: "auto",
-      instructions: requestedAccount
-        ? `请在 Chrome 窗口中重新登录 ${requestedAccount} 绑定的原 ModelScope 账号。完成后窗口会自动关闭并刷新该账号状态。`
-        : "请在新打开的 Chrome 窗口完成 ModelScope 短信和拖动验证码。Magpie 会自动等待并保存账号，成功后窗口关闭并转为后台运行。关闭登录窗口可取消，无需复制 Cookie。",
+      instructions: "请在 Chrome 窗口完成 ModelScope 短信和拖动验证码。Magpie 会自动识别账号：新账号会保存，已有账号会刷新原账号，不会重复添加或移动任务。完成后窗口自动关闭，无需复制 Cookie。",
       callback(_code, { signal: callbackSignal } = {}) {
         result ??= (async () => {
           const abort = AbortSignal.any([callbackSignal, deadline].filter(Boolean))
@@ -148,17 +146,13 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
         placement: "top",
         description: "开启后优先使用最新有效余额最多的账号；余额相同时选队列最短。关闭后使用 视频生成首选账号（未指定时按服务账号顺序）。",
       }],
-      methods: ["登录新账号", "重新登录已有账号"].map((label, index) => ({
-        type: "oauth",
-        label,
-        async authorize(inputs = {}, optionsForFlow = {}) {
-          const childAccount = process.env[CONNECT_ACCOUNT_ENV] || process.env[LEGACY_CONNECT_ACCOUNT_ENV]
-          if (index === 1 && !childAccount && !inputs?.account) {
-            throw new Error("请从需要重新登录的账号行点击「重新登录此账号」")
-          }
-          return authorize(inputs, optionsForFlow)
+      methods: [
+        {
+          type: "oauth",
+          label: "登录 / 重新登录账号",
+          authorize,
         },
-      })),
+      ],
       async usage(getAuth, _provider, { signal } = {}) {
         const auth = await getAuth()
         const account = String(auth?.key || "").trim()

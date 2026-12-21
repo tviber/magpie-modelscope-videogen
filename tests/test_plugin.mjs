@@ -125,7 +125,7 @@ test("one plugin export and independent account labels and magicube wallets", as
   const config = {}
   await plugin.config(config)
   assert.deepEqual(config.provider["modelscope-wan"].models, {})
-  assert.equal(plugin.auth.methods.length, 2)
+  assert.equal(plugin.auth.methods.length, 1)
   assert.match(plugin.auth.icon, /^data:image\/png;base64,/)
   for (let i = 0; i < profiles.length; i++) {
     process.env.VIDEOGEN_MAGPIE_CONNECT_ACCOUNT = profiles[i].id
@@ -177,7 +177,7 @@ test("account connection and usage expose expired health and a relogin action", 
   assert.deepEqual(usage.actions, [{ label: "重新登录此账号", kind: "authorize", account: "a" }])
 })
 
-test("relogin targets the selected saved account", async t => {
+test("the unified login method targets an existing account when hinted", async t => {
   const id = "d".repeat(48)
   let submitted
   const { plugin } = await fixture(t, async (req, res) => {
@@ -197,8 +197,7 @@ test("relogin targets the selected saved account", async t => {
     }
     res.end("{}")
   }, { testAccounts: true })
-  const method = plugin.auth.methods.find(item => item.label === "重新登录已有账号")
-  await assert.rejects(method.authorize({}), /账号行/)
+  const method = plugin.auth.methods[0]
   const result = await (await method.authorize({ account: "account-2" })).callback()
   assert.deepEqual(submitted, { account: "account-2" })
   assert.equal(result.type, "success")
@@ -235,9 +234,8 @@ test("native Magpie login only saves the matching verified account after callbac
     res.end("{}")
   }, { testAccounts: true })
   const method = plugin.auth.methods[0]
-  assert.equal(plugin.auth.methods.length, 2)
-  assert.equal(method.label, "登录新账号")
-  assert.equal(plugin.auth.methods[1].label, "重新登录已有账号")
+  assert.equal(plugin.auth.methods.length, 1)
+  assert.equal(method.label, "登录 / 重新登录账号")
   assert.equal(method.prompts, undefined)
   assert.equal(method.ask, undefined)
   assert.equal(method.type, "oauth")
