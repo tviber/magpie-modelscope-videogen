@@ -163,15 +163,20 @@ export const MagpieVideoGenTools = async (input = {}, options = {}) => {
           && profile.enabled !== false
           && profile.health
           && profile.health !== "refreshing"
+          && profile.health !== "expired"
+          && profile.health !== "blocked"
+          && profile.health !== "disabled"
         ) {
           try {
-            await request(options, "/v1/accounts/refresh-all", {
+            // Re-verify only this account. `refresh-all` wakes every account at once and the
+            // browser-slot limit then evicts the healthy, freshly logged-in ones (their
+            // session cookie only lives in that headless browser).
+            profile = await request(options, `/v1/accounts/${encodeURIComponent(account)}/refresh`, {
               method: "POST", body: "{}", signal, timeoutMs: 15_000,
             })
-            profile = await request(options, `/v1/accounts/${encodeURIComponent(account)}`, { signal })
           } catch (error) {
             if (signal?.aborted) throw error
-            // Older services may not expose refresh-all; keep the original snapshot.
+            // Older services may not expose the single-account refresh; keep the snapshot.
           }
         }
         const user = `${profile.label || account} · ${account}`

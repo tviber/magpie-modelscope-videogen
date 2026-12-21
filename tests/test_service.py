@@ -588,6 +588,64 @@ def test_refresh_all_schedules_idle_accounts_and_skips_running_generations(tmp_p
     service.stop()
 
 
+def test_refresh_all_does_not_wake_expired_accounts(tmp_path, monkeypatch):
+    service = make_service(tmp_path, {
+        "a": "http://127.0.0.1:9301", "b": "http://127.0.0.1:9302",
+    })
+    # `a` needs a fresh login (401); waking it again can only fail and would take a slot
+    # away from a healthy, freshly logged-in account.
+    service._record_account_failure("a", provider.ModelScopeAPIError("/api/v1/users/login/info", 401))
+    service._running = True
+    woken = []
+    monkeypatch.setattr(service, "_wake_account", woken.append)
+
+    result = service.refresh_all_accounts()
+
+    assert result["scheduled_accounts"] == ["b"]
+    assert "a" in result["skipped_accounts"]
+    assert woken == ["b"]
+    assert service.account_snapshot("a")["health"] == "expired"
+    service.stop()
+
+
+def test_refresh_all_schedules_no_more_accounts_than_free_browser_slots(tmp_path, monkeypatch):
+    service = make_service(tmp_path, {
+        f"account-{index}": f"http://127.0.0.1:{9310 + index}" for index in range(1, 4)
+    })
+    service.max_browsers = 1
+    service._running = True
+    woken = []
+    monkeypatch.setattr(service, "_wake_account", woken.append)
+
+    result = service.refresh_all_accounts()
+
+    assert len(result["scheduled_accounts"]) == 1
+    assert len(woken) == 1
+    assert len(result["skipped_accounts"]) == 2
+    service.stop()
+
+
+def test_slot_reclaim_never_evicts_a_healthy_freshly_logged_in_account(tmp_path):
+    import time
+
+    service = make_service(tmp_path, {
+        "account-1": "http://127.0.0.1:9301", "account-2": "http://127.0.0.1:9302",
+    })
+    service.account_profiles["account-1"].update({
+        "status": "connected", "checked_at": time.time(), "balance": 50,
+    })
+    service._record_account_failure(
+        "account-2", provider.ModelScopeAPIError("/api/v1/users/login/info", 401),
+    )
+
+    reclaimable = service._reclaimable_holders(
+        ["account-1", "account-2"], {"account-1": 0, "account-2": 0},
+    )
+
+    assert reclaimable == {"account-2"}
+    service.stop()
+
+
 def test_submit_turns_all_expired_accounts_into_a_relogin_action(tmp_path):
     service = make_service(tmp_path, {
         "a": "http://127.0.0.1:9301", "b": "http://127.0.0.1:9302",
